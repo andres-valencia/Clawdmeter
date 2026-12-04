@@ -1,6 +1,7 @@
 import { writeFile, mkdir, appendFile } from "node:fs/promises"
 import { assessment, graph, reviewOutputSchema } from "./graph.ts"
 import { api, heading, snapshot, target, verdictHeading } from "./github.ts"
+import { intakeComment, intakeHeading, intakeOutputSchema, replyOutputSchema, parseIntake, reconcile, sameQuestion, waitingOn, type Intake } from "./intake.ts"
 import { plan, type Trigger } from "./policy.ts"
 
 const number = Number(process.argv[2])
@@ -27,17 +28,24 @@ const body =
     : ""
 const changeRequested = comment && "state" in comment && comment.state === "CHANGES_REQUESTED" &&
   commentAuthor !== "github-actions[bot]"
-const route = changeRequested ? "review" : plan(trigger, previous, body)
-const needed = input.active && !input.gaps.length && route !== "refresh"
+const prior = context.priorIntake ?? (
+  !data.intake && previous.includes("\nIntake checked: `" + input.sha + "` · base `" + context.base + "`\n")
+    ? reconcile(input.sha, context.base, { feature: "", split: "" })
+    : undefined
+)
+const pending = prior && waitingOn(prior) !== "ready"
+const classify = prior?.head !== input.sha || prior?.base !== context.base
+const changedScope = pending && classify
+const route = changedScope && (trigger === "sync" || trigger === "sweep") ? "review"
+  : prior?.reviewDue && trigger === "sweep" ? "review"
+  : changeRequested && !pending ? "review" : plan(trigger, previous, body)
+const needed = input.active && !input.gaps.length && route !== "refresh" &&
+  (!pending || classify || route === "triage")
 const canPublish = stage === "publish" && input.active
 
 function liveStatus(code: string, revisionMatches: boolean) {
   if (!revisionMatches) return "New revision awaiting review"
   if (input.gaps.length) return "Review incomplete"
-  if (code !== "Recommend merge") return code
-  if (input.ci === "awaiting maintainer approval") return "Waiting for maintainer to approve CI"
-  if (input.ci === "pending") return "Waiting for CI"
-  if (input.ci === "failed") return "Contributor follow-up"
   return code
 }
 async function currentRevision() {
@@ -53,16 +61,26 @@ async function publishSummary(message: string) {
 }
 async function run() {
   if (stage === "preview") {
-    console.log({ pr: number, head: input.sha, ci: input.ci, route, gaps: input.gaps })
+    console.log({ pr: number, head: input.sha, ci: input.ci, route, classify, intake: prior && waitingOn(prior), gaps: input.gaps })
     return
   }
   if (stage === "plan") {
     await appendFile(
       process.env.GITHUB_OUTPUT!,
-      `key=${data.key}\nactive=${input.active}\nneeded=${needed}\ntriage=${needed && route === "triage"}\n`,
+      `key=${data.key}\nactive=${input.active}\nneeded=${needed}\ntriage=${needed && route === "triage"}\nclassify=${needed && classify}\n`,
     )
     if (!needed) return
     await mkdir(".review", { recursive: true })
+    const reply = data.trustedReply
+    await writeFile(".review/gate.json", JSON.stringify({
+      head: input.sha, base: context.base, prior, classify, triage: route === "triage",
+      ownerAuthored: context.ownerAuthored,
+      who: {
+        author: !!reply && reply.login.toLowerCase() === context.author.toLowerCase(),
+        owner: !!reply && reply.login.toLowerCase() === target.owner.toLowerCase(),
+        fresh: !!reply && !!data.intake?.created_at && Date.parse(reply.at) >= Date.parse(data.intake.created_at),
+      },
+    }))
     if (route === "triage")
       await writeFile(
         ".review/replies.json",
@@ -70,7 +88,11 @@ async function run() {
           {
             title: context.title,
             previous,
-            ci: input.ci,
+            intake: prior,
+            // Apply only this authenticated actor's decisions; never attribute another
+            // person's approval to the actor whose event is being processed.
+            decisionReplies: data.decisionReplies.some(r => r.id === reply?.id)
+              ? data.decisionReplies.filter(r => r.login.toLowerCase() === reply!.login.toLowerCase()) : [],
             head: input.sha,
             comment,
             thread: context.threads.find((t) =>
@@ -83,7 +105,8 @@ async function run() {
       )
     await appendFile(
       process.env.GITHUB_OUTPUT!,
-      "schema=" + JSON.stringify(reviewOutputSchema) + "\n",
+      "schema=" + JSON.stringify(reviewOutputSchema) + "\nintakeSchema=" + JSON.stringify(intakeOutputSchema) +
+      "\nreplySchema=" + JSON.stringify(replyOutputSchema) + "\n",
     )
     const { files, ...rest } = context
     for (const [i, file] of files.entries())
@@ -91,7 +114,8 @@ async function run() {
     await writeFile(
       ".review/input.json",
       JSON.stringify(
-        { ...rest, files: files.map(({ patch, ...f }, i) => ({ ...f, source: "patch-" + i + ".txt" })) },
+        { ...rest, code: { head: "source/head", base: "source/base" },
+          files: files.map(({ patch, ...f }, i) => ({ ...f, source: "patch-" + i + ".txt" })) },
         null,
         2,
       ),
@@ -99,22 +123,72 @@ async function run() {
     return
   }
   if (!["report", "publish"].includes(stage)) throw Error("Unknown review stage")
-  if (process.env.REVIEW_KEY !== data.key || !input.active) {
-    console.log("PR changed or inactive. Discarding result.")
+  if (!input.active) return
+  const stale = process.env.REVIEW_KEY !== data.key
+  if (stale && (!pending || !process.env.REVIEW_GATE || !process.env.REVIEW_KEY?.endsWith(":" + data.decisionKey))) {
+    console.log("PR changed. Discarding result.")
     return
   }
-  if (route === "refresh" || process.env.REVIEW_REUSE === "true") {
-    if (!previous) return
+  const refresh = async (status?: string) => {
+    if (!previous) {
+      if (data.summary && status) await publishSummary([heading, "", "Status: " + status, "", "Current CI: " + input.ci].join("\n"))
+      return
+    }
     const code = /^Code assessment: (.+)$/m.exec(previous)?.[1] || "Review incomplete"
     const same = previous.includes(
       "\nReviewed commit: `" + input.sha + "` · base `" + context.base + "`\n",
     )
     await publishSummary(
       previous
-        .replace(/^Status: .*$/m, "Status: " + liveStatus(code, same))
+        .replace(/^Status: .*$/m, "Status: " + (status || liveStatus(code, same)))
         .replace(/^Current CI: .*$/m, "Current CI: " + input.ci),
     )
+  }
+  function holdStatus(state: Intake) {
+    if (waitingOn(state) === "feature") return state.featureDecision === "deferred"
+      ? "Feature deferred by maintainer" : "Waiting for a maintainer feature decision"
+    return state.splitDecision === "splitting" ? "Waiting for revised scope" : "Waiting for the author's scope decision"
+  }
+  async function closeSuperseded(keepId?: number) {
+    if (!canPublish) return
+    for (const old of data.intakeComments) {
+      if (old.id === keepId) continue
+      const question = (old.body || "").split("\n<!-- intake-v1 ")[0].slice(intakeHeading.length).trim()
+      const archived = `## Previous Clawdmeter PR intake\n\n${question}\n\n**Superseded.** [Current intake question](#issuecomment-${keepId})`
+      if (await currentRevision()) await api.rest.issues.updateComment({ ...target, comment_id: old.id, body: archived })
+    }
+  }
+  if (route === "refresh" || process.env.REVIEW_REUSE === "true" || (!needed && pending)) {
+    if (pending && stage === "report") console.log(intakeComment(prior, target.owner).split("\n<!--")[0])
+    await closeSuperseded(data.intake?.id)
+    await refresh(pending ? holdStatus(prior) : prior?.reviewDue ? "Awaiting fresh code review" : undefined)
     return
+  }
+  let scope: Intake | undefined
+  if (needed) {
+    if (!process.env.REVIEW_GATE) throw Error("Intake did not produce a decision")
+    scope = parseIntake(process.env.REVIEW_GATE)
+    if (scope.head !== input.sha || scope.base !== context.base) throw Error("Intake evaluated a different revision")
+    const waiting = waitingOn(scope) !== "ready"
+    scope.reviewDue = !waiting && !!data.intake
+    if (waiting || data.intake) {
+      const message = intakeComment(scope, target.owner)
+      console.log(message.split("\n<!--")[0])
+      let keepId = data.intake?.id
+      if (canPublish && message !== data.intake?.body && await currentRevision()) {
+        if (data.intake && (!waiting || sameQuestion(prior, scope)))
+          await api.rest.issues.updateComment({ ...target, comment_id: data.intake.id, body: message })
+        else {
+          const result = await api.rest.issues.createComment({ ...target, issue_number: number, body: message })
+          keepId = result.data.id
+        }
+      }
+      await closeSuperseded(keepId)
+    }
+    if (waiting || stale) {
+      await refresh(waiting ? holdStatus(scope) : "Awaiting fresh code review")
+      return
+    }
   }
   const review = process.env.REVIEW_JSON ? assessment.parse(JSON.parse(process.env.REVIEW_JSON)) : null
   const checked = new Set(review?.findings.map((f) => f.thread))
@@ -126,16 +200,22 @@ async function run() {
     needs_evidence: "question:",
     preference: "question (maintainer):",
     nit: "suggestion (non-blocking):",
+    highlight: "note:",
     verified: "note:",
     fixed: "note:",
     justified: "note:",
   }
   const inlineComments: { path: string; line: number; side: "RIGHT"; body: string }[] = []
   const actions = new Set<string>()
+  const highlights = new Set<string>()
   const verified = new Set<string>()
   for (const f of review?.findings ?? []) {
     const detail = f.detail.replace(/\s+/g, " ").trim()
     const body = `**${labels[f.status]}** ${detail}`
+    if (f.status === "highlight") {
+      highlights.add(detail)
+      continue
+    }
     const item = f.path ? `**${labels[f.status]}** \`${f.path}\` — ${detail}` : body
     if (["verified", "fixed", "justified"].includes(f.status)) {
       verified.add(item)
@@ -157,6 +237,7 @@ async function run() {
   }
 
   const metadata = [
+    ...(scope ? ["Intake checked: `" + scope.head + "` · base `" + scope.base + "`"] : []),
     "Code assessment: " + code,
     "Reviewed commit: `" + input.sha + "` · base `" + context.base + "`",
   ]
@@ -173,6 +254,7 @@ async function run() {
     ...Array.from(actions, (item) => "- " + item),
     ...missing.map((m) => m.text),
     "",
+    ...(highlights.size ? ["**PR highlights**", "", ...Array.from(highlights, (h) => "- " + h), ""] : []),
     `<details><summary>Review details · ${verified.size} verified or resolved</summary>`,
     "",
     ...metadata,
@@ -201,7 +283,8 @@ async function run() {
   )
   const states = { APPROVE: "APPROVED", REQUEST_CHANGES: "CHANGES_REQUESTED", COMMENT: "COMMENTED" }
   async function submit(event: keyof typeof states, verdict: string) {
-    const body = `${verdictHeading}\n\n${verdict}\n\nReviewed base: \`${context.base}\``
+    const mention = code === "Recommend merge" ? `@${target.owner}\n\n` : ""
+    const body = `${verdictHeading}\n\n${mention}${verdict}\n\nReviewed base: \`${context.base}\``
     const repeated = latest?.state === states[event] && latest.commit === input.sha && latest.body === body
     if (repeated && !inlineComments.length) return
     if (!(await currentRevision())) return
@@ -223,6 +306,11 @@ async function run() {
     await submit("COMMENT", "No code blockers found. GitHub Actions approval is disabled for this repository.")
   }
   await publishSummary(summaryBody)
+  // A failed review or summary write leaves the durable retry outstanding.
+  if (review && scope?.reviewDue && data.intake && await currentRevision()) {
+    await api.rest.issues.updateComment({ ...target, comment_id: data.intake.id,
+      body: intakeComment({ ...scope, reviewDue: false }, target.owner) })
+  }
 }
 await run()
 
