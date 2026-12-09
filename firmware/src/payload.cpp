@@ -27,6 +27,14 @@ static int16_t clamp_count(JsonVariant v) {
     return (int16_t)(n < 0 ? 0 : n > 999 ? 999 : n);
 }
 
+// An account's problem (`f`, `af`; this fork): absent or 0 = none, 2 = sign
+// in; any other value is still a problem, shown as "no data".
+static int8_t acct_problem(JsonVariant v) {
+    if (!v.is<int32_t>()) return ACCT_OK;
+    const int32_t n = v.as<int32_t>();
+    return n <= 0 ? ACCT_OK : n == 2 ? ACCT_SIGN_IN : ACCT_NO_DATA;
+}
+
 bool payload_parse(const char* json, UsageData* out, const char** err) {
     JsonDocument doc;
     DeserializationError e = deserializeJson(doc, json);
@@ -149,6 +157,7 @@ bool payload_parse(const char* json, UsageData* out, const char** err) {
         d.acct_count = (int8_t)(v < 0 ? 0 : v > 127 ? 127 : v);
     }
     copy_str(d.acct_label, sizeof(d.acct_label), doc["al"] | "");
+    d.acct_problem = acct_problem(doc["af"]);
     for (JsonVariant entry : doc["o"].as<JsonArray>()) {
         if (d.other_count >= ACCT_OTHERS_MAX) break;
         JsonVariant i = entry["i"];
@@ -172,6 +181,9 @@ bool payload_parse(const char* json, UsageData* out, const char** err) {
         o.time_pct = entry["tp"] | 0;
         o.period_days = entry["pd"] | 30;
         copy_str(o.reset_date, sizeof(o.reset_date), entry["rd"] | "");
+        o.problem = acct_problem(entry["f"]);
+        // An account the app has never read comes with its problem and no numbers.
+        o.no_numbers = entry["s"].isNull() && entry["w"].isNull();
     }
 
     d.ok = doc["ok"] | false;

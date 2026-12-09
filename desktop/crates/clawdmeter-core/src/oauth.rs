@@ -125,6 +125,31 @@ fn file_token(config_dir: &Path) -> Option<Token> {
     parse_credentials(&std::fs::read_to_string(config_dir.join(".credentials.json")).ok()?)
 }
 
+/// This fork: a credentials blob that says Claude Code is signed out: no
+/// access token, or one that has expired with no refresh token to renew it
+/// (what a sign-out can leave behind: `expiresAt` 0, no `refreshToken`).
+/// Text that isn't JSON says nothing.
+pub fn signed_out_credentials(text: &str, now: i64) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(text.trim()) else { return false };
+    let o = v.get("claudeAiOauth").unwrap_or(&v);
+    let nonempty = |k: &str| o.get(k).and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    let expired = o.get("expiresAt").and_then(Value::as_i64).is_some_and(|ms| ms / 1000 <= now);
+    !nonempty("accessToken") || (expired && !nonempty("refreshToken"))
+}
+
+/// This fork: Claude Code is signed out of `config_dir`, by its credentials
+/// file ([`signed_out_credentials`]); no file is signed out too. Never on
+/// macOS, where the Keychain holds the sign-in.
+pub fn signed_out(config_dir: &Path, now: i64) -> bool {
+    if cfg!(target_os = "macos") {
+        return false;
+    }
+    match std::fs::read_to_string(config_dir.join(".credentials.json")) {
+        Ok(text) => signed_out_credentials(&text, now),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Read one account's token (never refreshing it). macOS: the Keychain,
 /// where Claude Code keeps it, then a credentials file (an old one may be
 /// left behind); elsewhere the credentials file. `None` when there is none
@@ -300,6 +325,25 @@ mod tests {
 
     fn at(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn signed_out_by_credentials() {
+        let now = 1_791_950_000;
+        // Signed in: a live token, or an expired one Claude Code can renew.
+        let live = r#"{"claudeAiOauth":{"accessToken":"t","refreshToken":"r","expiresAt":1791960000000}}"#;
+        let renewable = r#"{"claudeAiOauth":{"accessToken":"t","refreshToken":"r","expiresAt":1000}}"#;
+        let live_no_refresh = r#"{"claudeAiOauth":{"accessToken":"t","expiresAt":1791960000000}}"#;
+        let no_expiry = r#"{"claudeAiOauth":{"accessToken":"t"}}"#;
+        for text in [live, renewable, live_no_refresh, no_expiry, "not json"] {
+            assert!(!signed_out_credentials(text, now), "{text}");
+        }
+        // Signed out: what a sign-out left (expiry 0, no refresh token), or no token.
+        let left = r#"{"claudeAiOauth":{"accessToken":"t","expiresAt":0}}"#;
+        let empty_refresh = r#"{"claudeAiOauth":{"accessToken":"t","refreshToken":"","expiresAt":0}}"#;
+        for text in [left, empty_refresh, "{}", r#"{"claudeAiOauth":{"accessToken":""}}"#] {
+            assert!(signed_out_credentials(text, now), "{text}");
+        }
     }
 
     #[test]

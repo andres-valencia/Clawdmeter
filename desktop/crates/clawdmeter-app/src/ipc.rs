@@ -60,6 +60,16 @@ pub struct AccountError {
     pub retrying: bool,
 }
 
+/// This fork: an account the app can't read
+/// ([`clawdmeter_core::engine::Engine::account_problem`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountProblem {
+    /// Config dir.
+    pub dir: String,
+    /// Claude Code is signed out there: the user has to sign in.
+    pub sign_in: bool,
+}
+
 /// The window-facing view of [`Status`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
@@ -92,6 +102,10 @@ pub struct StatusSnapshot {
     pub logged_out: bool,
     /// Per-account errors.
     pub errors: Vec<AccountError>,
+    /// This fork: the accounts that can't be read (config dir), and whether
+    /// the user has to sign in there (else the reads keep failing).
+    #[serde(default)]
+    pub problems: Vec<AccountProblem>,
     /// Attention alert up.
     pub attention: bool,
     /// Hook activity 0-3.
@@ -190,6 +204,11 @@ impl StatusSnapshot {
                     message: x.message.clone(),
                     retrying: x.retrying,
                 })
+                .collect(),
+            problems: e
+                .problems
+                .iter()
+                .map(|(d, p)| AccountProblem { dir: d.display().to_string(), sign_in: *p == 2 })
                 .collect(),
             attention: e.attention,
             activity: e.activity,

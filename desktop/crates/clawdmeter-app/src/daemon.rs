@@ -237,6 +237,9 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
     // WiFi polling, `device_auth`); everything again on each connect.
     let mut auth_sync = AuthSync::default();
     let mut last_auth_check = 0;
+    // Which accounts' Claude Code is signed out (this fork), for the device
+    // and the tray's warning.
+    let mut last_signin_check = 0;
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -490,6 +493,13 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
                     }
                 }
             }
+        }
+
+        // ---- signed-out accounts (this fork) ----
+        if now - last_signin_check >= AUTH_CHECK_EVERY {
+            last_signin_check = now;
+            let out = engine.settings().config_dirs.iter().filter(|d| oauth::signed_out(d, now)).cloned().collect();
+            engine.set_signed_out(out);
         }
 
         // ---- the device's own WiFi polling: tokens and network ----

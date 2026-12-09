@@ -60,6 +60,8 @@ void accounts_ingest(const UsageData* d) {
     m.time_pct = d->time_pct;
     m.period_days = d->period_days;
     memcpy(m.reset_date, d->reset_date, sizeof(m.reset_date));
+    m.problem = d->acct_problem;
+    m.no_numbers = d->acct_no_numbers;
     keep(&m);
     for (int i = 0; i < d->other_count && i < ACCT_OTHERS_MAX; i++) keep(&d->others[i]);
 }
@@ -97,6 +99,8 @@ bool accounts_apply_view(UsageData* d) {
     d->time_pct = a->time_pct;
     d->period_days = a->period_days;
     memcpy(d->reset_date, a->reset_date, sizeof(d->reset_date));
+    d->acct_problem = a->problem;
+    d->acct_no_numbers = a->no_numbers;
     // Kept numbers, not a poll of this account: out of the rate math and the
     // reset detector (signals.cpp), like any replay.
     d->replay = true;

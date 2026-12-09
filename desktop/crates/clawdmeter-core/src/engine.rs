@@ -2,8 +2,8 @@
 //! to the device. The runtime (app crate) feeds it events, poll results and
 //! the clock, and performs the writes it asks for.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -98,6 +98,9 @@ pub struct EngineStatus {
     pub logged_out: bool,
     /// Per-account last error, for the settings window.
     pub errors: Vec<AccountError>,
+    /// This fork: the accounts that can't be read and why
+    /// ([`Engine::account_problem`]), for the tray's warning.
+    pub problems: Vec<(PathBuf, u8)>,
     /// An attention alert is up.
     pub attention: bool,
     /// Hook activity level 0-3.
@@ -240,6 +243,13 @@ pub struct Engine {
     pinned: Option<PathBuf>,
     /// The shown account or the labels changed with no poll: write them.
     view_dirty: bool,
+    /// Accounts whose Claude Code is signed out, from their credentials
+    /// ([`Engine::set_signed_out`]).
+    signed_out: BTreeSet<PathBuf>,
+    /// The accounts' problems ([`Engine::account_problems`]) the next write
+    /// carries, and those the device has; a change goes out like an event.
+    pending_problems: Vec<(usize, u8)>,
+    sent_problems: Option<Vec<(usize, u8)>>,
 }
 
 /// A Codex account that can't be read until its sign-in is renewed: no
@@ -300,6 +310,9 @@ impl Engine {
             desktop_chime_due: false,
             pinned: None,
             view_dirty: false,
+            signed_out: BTreeSet::new(),
+            pending_problems: Vec::new(),
+            sent_problems: None,
         }
     }
 
@@ -469,6 +482,7 @@ impl Engine {
         self.sent_k = None;
         self.sent_th = None;
         self.sent_tf = None;
+        self.sent_problems = None;
         // A fresh poll still waiting for its write goes out as one.
         let resend = !self.fresh_poll;
         if self.active.is_some() || self.logged_out {
@@ -826,14 +840,52 @@ impl Engine {
     /// a choice made in the app afterwards clears it.
     fn shown_choice(&self) -> Option<PathBuf> {
         let s = &self.settings;
-        let readable =
-            |d: &PathBuf| self.accounts.get(d).is_some_and(|a| a.last.is_some() && a.misses < STALE_AFTER_MISSES);
         self.pinned
             .as_ref()
-            .filter(|d| readable(d))
-            .or_else(|| s.chosen_account().filter(|d| readable(d)))
+            .filter(|d| self.readable(d))
+            .or_else(|| s.chosen_account().filter(|d| self.readable(d)))
             .cloned()
             .or_else(|| self.auto_active.clone())
+    }
+
+    /// It has a reading, and its last [`STALE_AFTER_MISSES`] polls didn't
+    /// all miss ([`Engine::shown_choice`]).
+    fn readable(&self, d: &Path) -> bool {
+        self.accounts.get(d).is_some_and(|a| a.last.is_some() && a.misses < STALE_AFTER_MISSES)
+    }
+
+    /// This fork: the accounts whose Claude Code is signed out, read from
+    /// their credentials by the caller. Only an account that also isn't
+    /// readable shows it ([`Engine::account_problem`]).
+    pub fn set_signed_out(&mut self, dirs: BTreeSet<PathBuf>) {
+        self.signed_out = dirs;
+    }
+
+    /// This fork: why a Claude account can't be read, for the device (`f` in
+    /// `o`, `af`): 2 = sign in (Claude Code is signed out there, or says
+    /// so), 1 = its polls keep failing. `None` while it is readable, by the
+    /// rule the shown account goes by, or before it ever failed.
+    pub fn account_problem(&self, dir: &Path) -> Option<u8> {
+        if self.readable(dir) {
+            return None;
+        }
+        let state = self.accounts.get(dir);
+        let error = state.and_then(|a| a.last_error.as_ref());
+        if self.signed_out.contains(dir) || error.is_some_and(UsageError::is_auth) {
+            Some(2)
+        } else {
+            error.map(|_| 1)
+        }
+    }
+
+    /// [`Engine::account_problem`] for each listed Claude account that has
+    /// one, by position. Empty with a single account.
+    pub fn account_problems(&self) -> Vec<(usize, u8)> {
+        let dirs = &self.settings.config_dirs;
+        if dirs.len() < 2 {
+            return Vec::new();
+        }
+        dirs.iter().enumerate().filter_map(|(i, d)| self.account_problem(d).map(|p| (i, p))).collect()
     }
 
     fn active_state(&self) -> Option<&AccountState> {
@@ -882,6 +934,10 @@ impl Engine {
             || self.sent_k != Some(k)
             || self.sent_th != Some(th)
             || self.sent_tf != Some(tf);
+        // This fork: an account that can't be read, or is readable again,
+        // goes out at once too.
+        self.pending_problems = self.account_problems();
+        let prefs_changed = prefs_changed || self.sent_problems.as_ref() != Some(&self.pending_problems);
 
         let (mut payload, kind) = if self.logged_out || (self.codex_gone && self.active.is_none()) {
             if !(self.fresh_poll || self.attention.pending()) {
@@ -979,13 +1035,22 @@ impl Engine {
         p.ai = Some(ai as u8);
         p.an = Some(dirs.len().min(most) as u8);
         p.al = Some(self.settings.account_label(ai));
+        p.af = self.account_problem(&dirs[ai]);
         let mut others = Vec::new();
         for (i, d) in dirs.iter().enumerate() {
             if i == ai || i > most || others.len() == crate::payload::OTHER_ACCOUNTS_MAX {
                 continue;
             }
-            if let Some(r) = self.accounts.get(d).and_then(|a| a.last.as_ref()) {
-                others.push(OtherAccount::from_reading(i as u8, self.settings.account_label(i), r, now));
+            // An account that can't be read goes along too, with why (and its
+            // last numbers, when it has any), so the device can show that.
+            let problem = self.account_problem(d);
+            let label = self.settings.account_label(i);
+            match self.accounts.get(d).and_then(|a| a.last.as_ref()) {
+                Some(r) => {
+                    others.push(OtherAccount { f: problem, ..OtherAccount::from_reading(i as u8, label, r, now) })
+                }
+                None if problem.is_some() => others.push(OtherAccount::unread(i as u8, label, problem)),
+                None => {}
             }
         }
         if !others.is_empty() {
@@ -1043,6 +1108,7 @@ impl Engine {
         if w.kind != WriteKind::NoData {
             self.sent_tf = Some(w.payload.tf.unwrap_or(0));
             self.view_dirty = false;
+            self.sent_problems = Some(self.pending_problems.clone());
         }
         // The switch reached the device: the shown account's numbers, or
         // "no data", after which it shows no account's.
@@ -1078,6 +1144,11 @@ impl Engine {
                     };
                     Some(AccountError { dir: k.clone(), message, retrying })
                 })
+                .collect(),
+            problems: self
+                .account_problems()
+                .into_iter()
+                .map(|(i, p)| (self.settings.config_dirs[i].clone(), p))
                 .collect(),
             attention: self.attention.active(),
             activity: self.activity.level(now),
@@ -1240,6 +1311,44 @@ mod tests {
         assert!(!e.status(T0 + 180).logged_out);
     }
 
+    // This fork: an account the app can't read rides along in `o` with why
+    // (`f`), without numbers when it was never read, so the device's button
+    // still reaches it. A change goes out at once; readable again, it clears.
+    #[test]
+    fn account_problems_reach_the_device() {
+        let mut e = Engine::new(settings("config_dirs = ~/.claude, ~/.claude-work\naccount_labels = Home, Work\n"));
+        let a = PathBuf::from("/h/.claude");
+        let b = PathBuf::from("/h/.claude-work");
+        let no_lines = || Err(UsageError::NoUsageLines("Total cost: $0".into()));
+        e.on_poll_results(T0, vec![(a.clone(), Ok(reading(10))), (b.clone(), no_lines())]);
+        let w = write(&mut e, T0).unwrap();
+        assert_eq!((w.payload.ai, w.payload.af), (Some(0), None));
+        let o = w.payload.o.unwrap();
+        assert_eq!((o.len(), o[0].i, o[0].l.as_str(), o[0].f, o[0].s), (1, 1, "Work", Some(1), None));
+        assert!(write(&mut e, T0 + 1).is_none());
+        // Its credentials say Claude Code is signed out there: "sign in", at once.
+        e.set_signed_out(BTreeSet::from([b.clone()]));
+        let w = write(&mut e, T0 + 2).unwrap();
+        assert_eq!((w.kind, w.payload.o.unwrap()[0].f), (WriteKind::Event, Some(2)));
+        assert!(write(&mut e, T0 + 3).is_none());
+        // Signed in and read again: no problem left, and the change goes out.
+        e.set_signed_out(BTreeSet::new());
+        e.on_poll_results(T0 + 60, vec![(b.clone(), Ok(reading(30)))]);
+        assert!(e.account_problems().is_empty());
+        let w = write(&mut e, T0 + 60).unwrap();
+        assert!(w.payload.af.is_none() && w.payload.o.unwrap().iter().all(|o| o.f.is_none() && o.s.is_some()));
+        // A reading kept through misses: a problem only once the account
+        // stops being readable (three misses), with its last numbers.
+        for t in 1..=3 {
+            e.on_poll_results(T0 + 60 + t * 60, vec![(b.clone(), no_lines())]);
+            assert_eq!(e.account_problem(&b), (t == 3).then_some(1), "miss {t}");
+        }
+        // One account alone: nothing to tell.
+        let mut one = Engine::new(settings(""));
+        one.set_signed_out(BTreeSet::from([a]));
+        assert!(one.account_problems().is_empty());
+    }
+
     // The account chosen on the device (its left button) stays shown,
     // whatever the selector would pick, and the others ride along in `o`.
     #[test]
@@ -1251,7 +1360,7 @@ mod tests {
         let w = write(&mut e, T0).unwrap();
         assert_eq!((w.payload.ai, w.payload.an, w.payload.al.as_deref()), (Some(1), Some(2), Some("Work")));
         let o = w.payload.o.unwrap();
-        assert_eq!((o.len(), o[0].i, o[0].l.as_str(), o[0].s), (1, 0, "Home", 10));
+        assert_eq!((o.len(), o[0].i, o[0].l.as_str(), o[0].s), (1, 0, "Home", Some(10)));
         // Chosen there: shown at once, as a replay (its numbers are old).
         e.on_device_view(0);
         assert_eq!(e.status(T0 + 5).active_account, Some(a.clone()));
@@ -2287,7 +2396,10 @@ mod tests {
         }
         e.update_settings(settings(&format!("{TWO}device_account = ~/b\n")));
         assert_eq!(e.status(T0 + 10).active_account, Some(a.clone()));
-        assert!(write(&mut e, T0 + 10).is_none(), "no switch");
+        // No switch, but the device hears that b can't be read (this fork).
+        let w = write(&mut e, T0 + 10).unwrap();
+        assert_eq!((w.payload.ai, w.payload.o.unwrap()[0].f), (Some(0), Some(1)));
+        assert!(write(&mut e, T0 + 11).is_none(), "no switch");
         e.on_poll_results(T0 + 200, vec![(b.clone(), Ok(reading(5)))]);
         assert_eq!(e.status(T0 + 200).active_account, Some(b.clone()));
         assert_eq!(write(&mut e, T0 + 200).unwrap().kind, WriteKind::Poll);

@@ -181,6 +181,49 @@ static void test_account_list_change_drops_kept_numbers(void) {
     TEST_ASSERT_EQUAL_INT(-1, accounts_next());         // only one account known
 }
 
+// An account the app can't read comes in `o` with its problem (`f`), and
+// without numbers when it was never read: the button still reaches it, and
+// the rewrite carries why. A later entry without `f` clears it.
+static void test_account_with_a_problem(void) {
+    UsageData d = parse(
+        "{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"acct\":\"pro\",\"ok\":true,\"ai\":0,\"an\":2,\"al\":\"Home\","
+        "\"o\":[{\"i\":1,\"l\":\"Work\",\"f\":2}]}");
+    TEST_ASSERT_EQUAL_INT(ACCT_OK, d.acct_problem);
+    TEST_ASSERT_EQUAL_INT(ACCT_SIGN_IN, d.others[0].problem);
+    TEST_ASSERT_TRUE(d.others[0].no_numbers);
+    accounts_ingest(&d);
+    TEST_ASSERT_EQUAL_INT(1, accounts_next());
+    UsageData v = d;
+    TEST_ASSERT_TRUE(accounts_apply_view(&v));
+    TEST_ASSERT_EQUAL_INT(ACCT_SIGN_IN, v.acct_problem);
+    TEST_ASSERT_TRUE(v.acct_no_numbers);
+    TEST_ASSERT_EQUAL_STRING("Work", v.acct_label);
+
+    // Read again, with kept numbers and a read that keeps failing.
+    d = parse(
+        "{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"acct\":\"pro\",\"ok\":true,\"ai\":0,\"an\":2,\"al\":\"Home\","
+        "\"o\":[{\"i\":1,\"l\":\"Work\",\"s\":55,\"sr\":40,\"w\":70,\"wr\":900,\"acct\":\"pro\",\"f\":1}]}");
+    accounts_ingest(&d);
+    v = d;
+    TEST_ASSERT_TRUE(accounts_apply_view(&v));
+    TEST_ASSERT_EQUAL_INT(ACCT_NO_DATA, v.acct_problem);
+    TEST_ASSERT_FALSE(v.acct_no_numbers);
+    TEST_ASSERT_EQUAL_FLOAT(55, v.session_pct);
+
+    // Readable again: no problem.
+    d = parse(HOME_SHOWN);
+    accounts_ingest(&d);
+    v = d;
+    TEST_ASSERT_TRUE(accounts_apply_view(&v));
+    TEST_ASSERT_EQUAL_INT(ACCT_OK, v.acct_problem);
+
+    // The shown account's own problem (`af`); an unknown value reads as no data.
+    d = parse("{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"ok\":true,\"ai\":0,\"an\":2,\"al\":\"Home\",\"af\":7}");
+    TEST_ASSERT_EQUAL_INT(ACCT_NO_DATA, d.acct_problem);
+    d = parse("{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"ok\":true,\"ai\":0,\"an\":2,\"al\":\"Home\",\"af\":0}");
+    TEST_ASSERT_EQUAL_INT(ACCT_OK, d.acct_problem);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_one_account_has_nothing_to_switch);
@@ -192,5 +235,6 @@ int main(void) {
     RUN_TEST(test_back_to_one_account);
     RUN_TEST(test_other_account_kinds);
     RUN_TEST(test_account_list_change_drops_kept_numbers);
+    RUN_TEST(test_account_with_a_problem);
     return UNITY_END();
 }

@@ -416,6 +416,13 @@ again; the choice survives a restart. The device keeps the last
 numbers of every account, so the button also works while the computer is
 asleep or out of range.
 
+When the app can't read an account, the button still reaches it: its meters
+show dimmed (dashes if it was never read) under a red status line, `Sign in
+again` when Claude Code is signed out of that folder, or `No data` when its
+reads keep failing (three misses in a row). On Windows the app also shows a
+notification, once per problem. To sign in again, run Claude Code with that
+folder (`CLAUDE_CONFIG_DIR=~/.claude-work claude`, then `/login`).
+
 ### Without the computer
 
 When the Bluetooth link drops (the computer is off, asleep or out of range),

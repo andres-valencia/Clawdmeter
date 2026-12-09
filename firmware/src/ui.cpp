@@ -136,6 +136,8 @@ static bool     s_ble_connected = false;   // cached BLE connection state
 static bool     s_cloud_live = false;      // the device reads usage itself over WiFi (cloud.h)
 static long     s_cloud_read = 0;          // local wall-clock seconds of its last read
 static bool     s_host_expected = false;   // paired, with a usable token (ui_set_host_expected)
+static int8_t   s_problem = ACCT_OK;       // the account on screen can't be read (data.h AcctProblem):
+                                           //   its meters dim under a red status line saying why
 static uint32_t connected_at_ms = 0;       // when we last entered CONNECTED ("Connected" dwell)
 
 // Animation state
@@ -1018,6 +1020,7 @@ static const char* first_pill(const UsageData* data, const char* kind) {
 }
 
 static void draw_usage(const UsageData* data);
+static void update_view_state(void);
 
 void ui_show_account(const UsageData* data) {
     if (!data->valid || !data->ok) return;
@@ -1121,8 +1124,19 @@ static void draw_usage(const UsageData* data) {
         lv_obj_set_style_text_font(lbl_weekly_reset, L.reset_font, 0);
         lv_label_set_text(lbl_weekly_reset, buf);
     }
+    // An account the app has never read (this fork): dashes, not zeros.
+    if (data->acct_no_numbers && !data->enterprise && !resets_card) {
+        lv_label_set_text(lbl_session_pct, "--%");
+        lv_label_set_text(lbl_session_reset, "---");
+        lv_bar_set_value(bar_session, 0, LV_ANIM_OFF);
+        lv_label_set_text(lbl_weekly_pct, "--%");
+        lv_label_set_text(lbl_weekly_reset, "---");
+        lv_bar_set_value(bar_weekly, 0, LV_ANIM_OFF);
+    }
     if (!resets_card) hide_resets_card();
     apply_bar_colors(data);
+    s_problem = data->acct_problem;
+    update_view_state();
 }
 
 // Pick the usage-view sub-screen: pairing hint (BLE down), stale meters
@@ -1142,9 +1156,11 @@ static void update_view_state(void) {
         // PWR button re-pair by a touch hold on the hint itself, so they
         // always show it; a cleared pairing brings it back (ui_set_pair_hint).
         const bool pwr = board_caps().has_pwr_button;
-        v = s_cloud_live && have_last_data ? 2
+        v = s_cloud_live && have_last_data ? (s_problem ? 1 : 2)
           : (data_received && have_last_data && pwr) ? 1
           : (s_host_expected && pwr && pair_hint != PAIR_HINT_CLEARED) ? 1 : 0;
+    } else if (s_problem && have_last_data) {
+        v = 1;  // the account on screen can't be read: its numbers, dimmed
     } else if (data_received && data_ok && (lv_tick_get() - last_data_ms) < DATA_FRESH_MS) {
         v = 2;  // live usage
     } else {
@@ -1199,6 +1215,28 @@ void ui_tick_anim(void) {
 
     if (alert_active) return;          // the status line holds the alert message
 
+    // The account on screen can't be read (this fork): why, in red, over its
+    // dimmed numbers, connected or not. When it clears, the line in force
+    // redraws (status_offline set below makes every branch restyle).
+    static int8_t problem_shown = ACCT_OK;
+    if (s_problem && have_last_data) {
+        if (problem_shown != s_problem) {
+            problem_shown = s_problem;
+            status_offline = true;
+            offline_phase = -1;
+            lv_obj_set_style_text_color(lbl_anim, theme_color(TH_RED), 0);
+            const char* why = s_problem == ACCT_SIGN_IN ? "Sign in again" : "No data";
+            static char pbuf[40];
+            snprintf(pbuf, sizeof(pbuf), "%s %s", spinner_frames[1], why);
+            if (layout_text_width(L.status_font, pbuf) > L.status_w) snprintf(pbuf, sizeof(pbuf), "%s", why);
+            lv_label_set_text(lbl_anim, pbuf);
+            still_shown = nullptr;
+            frozen_shown = nullptr;
+        }
+        return;
+    }
+    problem_shown = ACCT_OK;
+
     // No host and the last numbers still up (update_view_state): "Offline",
     // then when they were last updated, back and forth.
     // No host, but the device reads usage itself: "WiFi" and the time of its
@@ -1208,6 +1246,7 @@ void ui_tick_anim(void) {
         if (status_offline) {
             status_offline = false;
             lv_obj_set_style_text_color(lbl_anim, theme_color(TH_ACCENT), 0);
+            shown = -1;                // the red line was up: redraw this one
         }
         if (s_cloud_read != shown) {
             shown = s_cloud_read;

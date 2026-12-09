@@ -25,6 +25,15 @@ struct AcctNumbers {
     int    time_pct;
     int    period_days;
     char   reset_date[12];
+    int8_t problem;          // `f` the app can't read it: an AcctProblem
+    bool   no_numbers;       // never read: the meters show dashes
+};
+
+// Why the app can't read an account (`f` in `o`, `af` for the shown one).
+enum AcctProblem : int8_t {
+    ACCT_OK      = 0,
+    ACCT_NO_DATA = 1,        // its reads keep failing; the app keeps trying
+    ACCT_SIGN_IN = 2,        // Claude Code is signed out there: the user has to sign in
 };
 
 struct UsageData {
@@ -85,6 +94,8 @@ struct UsageData {
     int8_t   acct_idx;       // `ai` which account these numbers are; -1 = absent
     int8_t   acct_count;     // `an` accounts the app has; 0 = absent
     char     acct_label[ACCT_LABEL_LEN];   // `al` this account's name; "" = absent
+    int8_t   acct_problem;   // `af` the app can't read this account: an AcctProblem
+    bool     acct_no_numbers;// these meters are an account never read (dashes)
     uint8_t  other_count;    // entries read from `o`
     AcctNumbers others[ACCT_OTHERS_MAX];   // `o` the other accounts' latest numbers
     bool     has_fable_color;// `fc` present and well-formed

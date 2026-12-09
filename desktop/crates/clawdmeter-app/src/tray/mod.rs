@@ -16,6 +16,7 @@ pub mod mac_menu;
 pub mod pace;
 #[cfg(target_os = "linux")]
 mod sni;
+mod warn;
 
 use std::process::{Child, Command as Proc};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -698,6 +699,8 @@ struct TrayApp {
     /// What the config file last said of `keep_awake` and its deadline
     /// ([`keep_awake_after_reload`]).
     keep_awake_file: KeepAwakeChoice,
+    /// The account problems already notified (this fork, [`warn`]).
+    warned: Vec<ipc::AccountProblem>,
 }
 
 impl TrayApp {
@@ -1041,6 +1044,12 @@ impl TrayApp {
                 let _ = t.set_tooltip(Some(tooltip(&snap)));
             }
         }
+        // This fork: an account that can't be read is told once per problem.
+        for p in warn::new_problems(&mut self.warned, &snap.problems) {
+            let body = warn::text(&warn::label(&self.settings, &p.dir), &p);
+            let shown = self.tray.as_ref().is_some_and(|t| warn::show(t, "Clawdmeter", &body));
+            log::info!("account warning ({}): {body}", if shown { "notified" } else { "not shown" });
+        }
         let changed = self.last_written.as_ref().is_none_or(|w| !w.same_content(&snap));
         if changed || now - self.last_written_at >= STATUS_REFRESH_SECS {
             if let Err(e) = ipc::write_status(&self.paths, &snap) {
@@ -1232,6 +1241,7 @@ fn run_locked(paths: Paths, _lock: Option<std::fs::File>) -> i32 {
             settings.keep_awake.wish(settings.keep_awake.deadline(settings.keep_awake_until, unix_now())),
         ),
         keep_awake_file: (settings.keep_awake, settings.keep_awake_until),
+        warned: Vec::new(),
         daemon: Some(daemon::spawn(paths.clone())),
         paths,
         items: None,

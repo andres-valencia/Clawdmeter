@@ -4,7 +4,7 @@
 //! the old daemons wrote them, plus the Fable weekly % `wf`, the Codex keys
 //! `pv`, `rc`, `rx`, the additive fast-clock fields `a`, `e`, `es`, `n`, `rp`,
 //! the device settings `lv`, `aa`, `pm`, `ss`, `pk`, `ds`, `qs`, `qe`, `k1`–`k3`,
-//! `th` and `fc`, and this fork's account keys `ai`, `an`, `al` and `o` (old
+//! `th` and `fc`, and this fork's account keys `ai`, `an`, `al`, `af` and `o` (old
 //! firmware ignores unknown keys).
 
 use chrono::{DateTime, Datelike, Months, TimeZone, Utc};
@@ -22,7 +22,8 @@ pub const OTHER_ACCOUNTS_MAX: usize = 3;
 
 /// Another account's numbers (an `o` entry), so the device can show it on
 /// its own when the user switches accounts there. Same meaning as the
-/// top-level keys of the same name.
+/// top-level keys of the same name. The numbers are absent only for an
+/// account never read that has a problem (`f`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct OtherAccount {
     /// Its position in `config_dirs` (what `ai` is for the shown account).
@@ -30,15 +31,20 @@ pub struct OtherAccount {
     /// Its label (what `al` is for the shown account).
     pub l: String,
     /// Session % used (spend % for "ent"; 0 for "week").
-    pub s: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub s: Option<u32>,
     /// Minutes until the session resets; -1 = not started.
-    pub sr: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sr: Option<i64>,
     /// Weekly % used.
-    pub w: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub w: Option<u32>,
     /// Minutes until the weekly reset; -1 = unknown.
-    pub wr: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wr: Option<i64>,
     /// Account kind: "pro", "week" or "ent".
-    pub acct: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acct: Option<String>,
     /// Enterprise: % of the billing period elapsed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tp: Option<u32>,
@@ -48,6 +54,10 @@ pub struct OtherAccount {
     /// Enterprise: reset date text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rd: Option<String>,
+    /// This fork: the app can't read it: 2 = sign in, 1 = no data (what
+    /// `af` is for the shown account).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub f: Option<u8>,
 }
 
 impl OtherAccount {
@@ -57,15 +67,21 @@ impl OtherAccount {
         OtherAccount {
             i,
             l: label,
-            s: p.s.unwrap_or(0),
-            sr: p.sr.unwrap_or(-1),
-            w: p.w.unwrap_or(0),
-            wr: p.wr.unwrap_or(-1),
-            acct: p.acct.unwrap_or_else(|| "pro".to_owned()),
+            s: Some(p.s.unwrap_or(0)),
+            sr: Some(p.sr.unwrap_or(-1)),
+            w: Some(p.w.unwrap_or(0)),
+            wr: Some(p.wr.unwrap_or(-1)),
+            acct: Some(p.acct.unwrap_or_else(|| "pro".to_owned())),
             tp: p.tp,
             pd: p.pd,
             rd: p.rd,
+            f: None,
         }
+    }
+
+    /// An account never read, with its problem: no numbers.
+    pub fn unread(i: u8, label: String, f: Option<u8>) -> Self {
+        OtherAccount { i, l: label, f, ..Default::default() }
     }
 }
 
@@ -218,6 +234,9 @@ pub struct Payload {
     /// The shown account's label (ASCII, at most [`ACCOUNT_LABEL_MAX`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub al: Option<String>,
+    /// The app can't read the shown account (this fork; an `o` entry's `f`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub af: Option<u8>,
     /// The other accounts' latest numbers. The device keeps them and shows
     /// one when the user switches accounts there, with or without the app.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -228,7 +247,7 @@ pub struct Payload {
 pub const PAYLOAD_KEYS: &[&str] = &[
     "s", "sr", "w", "wr", "wf", "st", "acct", "pv", "rc", "rx", "tp", "pd", "rd", "t", "tf", "c", "ok", "b", "m", "x",
     "a", "e", "es", "n", "rp", "lv", "aa", "pm", "ss", "pk", "ds", "qs", "qe", "k1", "k2", "k3", "th", "fc", "ai",
-    "an", "al", "o",
+    "an", "al", "af", "o",
 ];
 
 /// The fast-clock keys added in v0.4 (old firmware ignores them).
@@ -711,7 +730,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&tiny).unwrap();
         assert!(v.get("m").is_none());
         // The other accounts go last, one at a time, once the message is gone.
-        let other = |i| OtherAccount { i, l: "Work".into(), acct: "pro".into(), ..Default::default() };
+        let other = |i| OtherAccount { i, l: "Work".into(), acct: Some("pro".into()), ..Default::default() };
         let two = Payload { o: Some(vec![other(1), other(2)]), ..base };
         let all = two.to_json().len();
         let v: serde_json::Value = serde_json::from_slice(&two.encode(all)).unwrap();
@@ -896,7 +915,8 @@ mod tests {
             ai: Some(0),
             an: Some(2),
             al: Some("Home".into()),
-            o: Some(vec![OtherAccount { i: 1, l: "Work".into(), acct: "pro".into(), ..Default::default() }]),
+            af: Some(1),
+            o: Some(vec![OtherAccount { i: 1, l: "Work".into(), acct: Some("pro".into()), ..Default::default() }]),
         };
         let v: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&pl.to_json()).unwrap();
         // serde_json's Map is sorted without preserve_order; check membership.
