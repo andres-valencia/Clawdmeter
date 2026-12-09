@@ -2,15 +2,9 @@ name: PR review assistant
 on:
   workflow_dispatch:
     inputs:
-      scope:
-        description: Review one PR or all open non-draft PRs
-        required: true
-        type: choice
-        options: [single, all]
-        default: single
       pr:
-        description: PR number for single scope; leave blank for all
-        required: false
+        description: Pull request number
+        required: true
         type: string
       mode:
         description: Preview in logs or publish reviews and comments
@@ -18,6 +12,11 @@ on:
         type: choice
         options: [preview, publish]
         default: preview
+      quiet:
+        description: Wait for five quiet minutes before this manual review
+        required: false
+        type: boolean
+        default: false
   pull_request_target:
     types: [opened, reopened, ready_for_review, synchronize, review_requested]
   issue_comment:
@@ -25,61 +24,21 @@ on:
   workflow_run:
     workflows: [Desktop, Firmware, PR review conversation]
     types: [completed]
-  schedule:
-    - cron: '23 */4 * * *'
 permissions: {}
 jobs:
-  select:
-    if: >-
-      (github.event_name == 'workflow_dispatch' || vars.CLAWDMETER_AUTO_REVIEW == 'true' || vars.CLAWDMETER_PILOT_PRS != '') &&
-      (github.event_name != 'workflow_dispatch' || github.ref_name == github.event.repository.default_branch) &&
-      (github.event_name != 'issue_comment' || (github.event.issue.pull_request && github.event.comment.user.type != 'Bot'))
-    runs-on: ubuntu-latest
+  intake:
     permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      prs: ${{ steps.select.outputs.prs }}
-      trigger: ${{ steps.select.outputs.trigger }}
-      kind: ${{ steps.select.outputs.kind }}
-      commentId: ${{ steps.select.outputs.commentId }}
-      publish: ${{ steps.select.outputs.publish }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - working-directory: tools/pr-review
-        run: npm ci --ignore-scripts --no-audit
-      - id: select
-        working-directory: tools/pr-review
-        env:
-          AUTO_REVIEW: ${{ vars.CLAWDMETER_AUTO_REVIEW }}
-          PILOT_PRS: ${{ vars.CLAWDMETER_PILOT_PRS }}
-          GH_TOKEN: ${{ github.token }}
-        run: node select.ts
-  review:
-    needs: select
-    if: needs.select.outputs.prs != '[]'
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        pr: ${{ fromJSON(needs.select.outputs.prs) }}
-    permissions:
-      contents: read
+      actions: read
+      contents: write
       pull-requests: write
       issues: read
-      actions: read
-    uses: ./.github/workflows/pr-review-one.yml
+      checks: read
+      statuses: read
+    uses: HermannBjorgvin/swamped/.github/workflows/intake.yml@2343b4bdd7e9a54f42ec35092e4833d2a165d929
     with:
-      pr: ${{ matrix.pr }}
-      trigger: ${{ needs.select.outputs.trigger }}
-      kind: ${{ needs.select.outputs.kind }}
-      commentId: ${{ needs.select.outputs.commentId }}
-      publish: ${{ fromJSON(needs.select.outputs.publish) }}
+      auto_review_all_prs: ${{ vars.CLAWDMETER_AUTO_REVIEW == 'true' }}
+      excluded_prs: "136,191,242"
+      exclude_prs_opened_before: ${{ vars.CLAWDMETER_EXCLUDE_PRS_OPENED_BEFORE }}
+      resolve_legacy_claude_threads: true
     secrets:
       claude_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

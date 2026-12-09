@@ -77,6 +77,7 @@ const ASSETS: &[(&str, &[u8])] = bundled![
         "waveshare_lcd_28c",
         "lilygo_t4s3",
         "waveshare_lcd_183",
+        "waveshare_lcd_35_c",
         "esp32_s3_4848s040",
         "waveshare_amoled_143",
         "waveshare_amoled_132",
@@ -113,6 +114,7 @@ const ASSETS: &[(&str, &[u8])] = bundled![
         "copy",
         "chevron-right",
         "chevron-down",
+        "chevron-up",
         "check",
         "mic",
         "keyboard",
@@ -128,6 +130,7 @@ const ASSETS: &[(&str, &[u8])] = bundled![
         "ban",
         "linux",
         "ticket",
+        "bell",
     ],
 ];
 

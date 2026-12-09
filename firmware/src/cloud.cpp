@@ -471,6 +471,9 @@ bool cloud_take_update(UsageData* out, int prefer) {
     d.liveliness = -1;
     d.attn_anim_s = -1;
     d.pace_marker = -1;
+    d.screensaver = -1;
+    d.tap_face = -1;
+    d.display_sleep = -1;
     d.btn_primary = d.btn_secondary = d.btn_pwr = -1;
     const int n = count > 0 ? count : 1;
     d.acct_count = (int8_t)(n > 127 ? 127 : n);
