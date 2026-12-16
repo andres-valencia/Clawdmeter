@@ -17,11 +17,11 @@ static UsageData parse(const char* json) {
 
 // The app shows account 0 ("Home") and sends account 1 ("Work") along.
 static const char* const HOME_SHOWN =
-    "{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"acct\":\"pro\",\"ok\":true,\"ai\":0,\"an\":2,\"al\":\"Home\","
+    "{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"acct\":\"pro\",\"ok\":true,\"ai\":0,\"ac\":2,\"at\":\"Home\","
     "\"o\":[{\"i\":1,\"l\":\"Work\",\"s\":55,\"sr\":40,\"w\":70,\"wr\":900,\"acct\":\"pro\"}]}";
 // The app shows account 1 and sends account 0 along.
 static const char* const WORK_SHOWN =
-    "{\"s\":56,\"sr\":39,\"w\":70,\"wr\":899,\"acct\":\"pro\",\"ok\":true,\"ai\":1,\"an\":2,\"al\":\"Work\","
+    "{\"s\":56,\"sr\":39,\"w\":70,\"wr\":899,\"acct\":\"pro\",\"ok\":true,\"ai\":1,\"ac\":2,\"at\":\"Work\","
     "\"o\":[{\"i\":0,\"l\":\"Home\",\"s\":10,\"sr\":99,\"w\":20,\"wr\":4999,\"acct\":\"pro\"}]}";
 
 static void test_one_account_has_nothing_to_switch(void) {
@@ -141,7 +141,7 @@ static void test_back_to_one_account(void) {
 
 static void test_other_account_kinds(void) {
     UsageData d = parse(
-        "{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"acct\":\"pro\",\"ok\":true,\"ai\":0,\"an\":3,\"al\":\"Home\","
+        "{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"acct\":\"pro\",\"ok\":true,\"ai\":0,\"ac\":3,\"at\":\"Home\","
         "\"o\":[{\"i\":1,\"l\":\"Ultra\",\"s\":0,\"sr\":-1,\"w\":48,\"wr\":7900,\"acct\":\"week\"},"
         "{\"i\":2,\"l\":\"Corp\",\"s\":41,\"sr\":23040,\"w\":0,\"wr\":0,\"acct\":\"ent\",\"tp\":48,\"pd\":31,\"rd\":\"Nov 1\"}]}");
     accounts_ingest(&d);
@@ -174,7 +174,7 @@ static void test_account_list_change_drops_kept_numbers(void) {
     UsageData d = parse(HOME_SHOWN);
     accounts_ingest(&d);
     accounts_next();                                    // -> 1
-    d = parse("{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"ok\":true,\"ai\":0,\"an\":3,\"al\":\"Home\"}");
+    d = parse("{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"ok\":true,\"ai\":0,\"ac\":3,\"at\":\"Home\"}");
     accounts_ingest(&d);
     TEST_ASSERT_EQUAL_INT(3, accounts_count());
     TEST_ASSERT_FALSE(accounts_apply_view(&d));         // nothing kept for 1 any more
@@ -186,7 +186,7 @@ static void test_account_list_change_drops_kept_numbers(void) {
 // the rewrite carries why. A later entry without `f` clears it.
 static void test_account_with_a_problem(void) {
     UsageData d = parse(
-        "{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"acct\":\"pro\",\"ok\":true,\"ai\":0,\"an\":2,\"al\":\"Home\","
+        "{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"acct\":\"pro\",\"ok\":true,\"ai\":0,\"ac\":2,\"at\":\"Home\","
         "\"o\":[{\"i\":1,\"l\":\"Work\",\"f\":2}]}");
     TEST_ASSERT_EQUAL_INT(ACCT_OK, d.acct_problem);
     TEST_ASSERT_EQUAL_INT(ACCT_SIGN_IN, d.others[0].problem);
@@ -201,7 +201,7 @@ static void test_account_with_a_problem(void) {
 
     // Read again, with kept numbers and a read that keeps failing.
     d = parse(
-        "{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"acct\":\"pro\",\"ok\":true,\"ai\":0,\"an\":2,\"al\":\"Home\","
+        "{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"acct\":\"pro\",\"ok\":true,\"ai\":0,\"ac\":2,\"at\":\"Home\","
         "\"o\":[{\"i\":1,\"l\":\"Work\",\"s\":55,\"sr\":40,\"w\":70,\"wr\":900,\"acct\":\"pro\",\"f\":1}]}");
     accounts_ingest(&d);
     v = d;
@@ -218,9 +218,9 @@ static void test_account_with_a_problem(void) {
     TEST_ASSERT_EQUAL_INT(ACCT_OK, v.acct_problem);
 
     // The shown account's own problem (`af`); an unknown value reads as no data.
-    d = parse("{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"ok\":true,\"ai\":0,\"an\":2,\"al\":\"Home\",\"af\":7}");
+    d = parse("{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"ok\":true,\"ai\":0,\"ac\":2,\"at\":\"Home\",\"af\":7}");
     TEST_ASSERT_EQUAL_INT(ACCT_NO_DATA, d.acct_problem);
-    d = parse("{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"ok\":true,\"ai\":0,\"an\":2,\"al\":\"Home\",\"af\":0}");
+    d = parse("{\"s\":10,\"sr\":100,\"w\":20,\"wr\":5000,\"ok\":true,\"ai\":0,\"ac\":2,\"at\":\"Home\",\"af\":0}");
     TEST_ASSERT_EQUAL_INT(ACCT_OK, d.acct_problem);
 }
 

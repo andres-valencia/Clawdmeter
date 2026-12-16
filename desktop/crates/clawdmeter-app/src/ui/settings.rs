@@ -16,7 +16,7 @@ use clawdmeter_core::autostart::{self, LaunchMode};
 use clawdmeter_core::buttons::{KeyChord, LabelStyle, MediaKey, Unmappable, MOD_ALT, MOD_CTRL, MOD_GUI, MOD_SHIFT};
 use clawdmeter_core::config::{
     parse_rgb, AlertOn, AttentionAnim, Button, ButtonAction, ClockMode, ColorToken, ConfigFile, DeviceTheme,
-    DisplaySleep, Palette, QuietHours, ScreensaverAfter, TimeOfDay, LIVELINESS_MAX,
+    DisplaySleep, Palette, QuietHours, ResetTime, ScreensaverAfter, TimeOfDay, LIVELINESS_MAX,
 };
 use clawdmeter_core::platform::{Appearance, AppearanceWatch};
 use clawdmeter_core::themes::{FollowTheme, FOLLOWING, PRESETS};
@@ -569,22 +569,34 @@ impl SettingsView {
     fn device_pane(&mut self, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let snap = self.snap.clone();
         let rec = ipc::load_firmware_record(&self.paths);
-        let env = self.device.info.as_ref().map(|i| i.env.clone()).or_else(|| rec.as_ref().map(|r| r.env.clone()));
+        // What the board says right now: over USB, else over Bluetooth (its
+        // INFO characteristic); else the last record.
+        let live = snap.as_ref().filter(|s| s.link == "connected" && s.device_env.is_some());
+        let env = self
+            .device
+            .info
+            .as_ref()
+            .map(|i| i.env.clone())
+            .or_else(|| live.and_then(|s| s.device_env.clone()))
+            .or_else(|| rec.as_ref().map(|r| r.env.clone()));
         let ver = self
             .device
             .info
             .as_ref()
             .map(|i| i.ver.clone())
+            .or_else(|| live.and_then(|s| s.device_ver.clone()))
             .or_else(|| rec.as_ref().map(|r| r.ver.clone()))
             .or_else(|| snap.as_ref().and_then(|s| s.device_firmware.clone()));
+        let over_bluetooth = live.is_some_and(|s| s.device_ota == Some(true));
         let board = env.as_deref().and_then(boards::board);
         let name: SharedString = match (board, &env) {
             (Some(b), _) => b.name.into(),
             (None, Some(e)) => e.clone().into(),
             (None, None) => "Board not identified".into(),
         };
-        // Without a live USB answer, the identity is what was last seen.
-        let cached = self.device.info.is_none() && env.is_some();
+        // Without a live answer (USB or Bluetooth), the identity is what was
+        // last seen.
+        let cached = self.device.info.is_none() && live.is_none() && env.is_some();
         let detail: Option<SharedString> = match (board, cached) {
             (Some(b), true) => Some(format!("{} · last detected", b.product).into()),
             (Some(b), false) => Some(b.product.into()),
@@ -640,7 +652,14 @@ impl SettingsView {
                         .child(div().font_family(FONT_DISPLAY).text_size(px(20.)).child(name))
                         .when_some(detail, |d, x| d.child(div().text_size(px(12.5)).text_color(t.mute).child(x))),
                 )
-                .child(div().flex().flex_wrap().gap(px(6.)).child(pill(t, link, link_tone)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(pill(t, link, link_tone))
+                        .when(over_bluetooth, |d| d.child(pill(t, "Updates over Bluetooth", Tone::Plain))),
+                )
                 .child(div().text_size(px(13.)).text_color(t.dim).child(firmware))
                 .child(div().text_size(px(13.)).text_color(t.mute).child(usb))
                 .child(div().flex().pt(px(4.)).child(button(
@@ -678,6 +697,26 @@ impl SettingsView {
                 move |m, _, cx| {
                     let _ = me.update(cx, |v, cx| {
                         v.save(|s, _| s.clock = m);
+                        cx.notify();
+                    });
+                },
+            ),
+        ));
+        let me = cx.entity().downgrade();
+        pane = pane.child(field(
+            t,
+            "Reset time",
+            "How the meters say when usage resets: in 4h 16m, at 4:40pm, or both. On a narrow board \
+             a line shows the time alone, or the countdown where even that doesn't fit.",
+            segmented(
+                t,
+                "reset-time",
+                &ResetTime::ALL.map(|r| (r, reset_time_label(r))),
+                &self.settings.reset_time,
+                true,
+                move |r, _, cx| {
+                    let _ = me.update(cx, |v, cx| {
+                        v.save(|s, _| s.reset_time = r);
                         cx.notify();
                     });
                 },
@@ -1342,7 +1381,11 @@ impl SettingsView {
         let listening = self.recording == Some(b);
         let (glyph, label, hint) = match listening {
             true => ("keyboard", "Press keys…".to_owned(), "Recording a shortcut"),
-            false => (action_icon(action), action.label(LabelStyle::current()), action_hint(b, action)),
+            false => (
+                action_icon(action),
+                action.label(LabelStyle::current()),
+                action_hint(b, action, self.settings.accounts().nth(1).is_some()),
+            ),
         };
         let label_color = match (listening, action) {
             (true, _) => t.focus,
@@ -1432,9 +1475,15 @@ impl SettingsView {
         for (i, m) in MediaKey::ALL.into_iter().enumerate() {
             media = media.child(choice(format!("{id}-media-{i}"), ButtonAction::Media(m), m.label().into()));
         }
+        // With one account there's no other to show: offered once a second
+        // is listed, or while it's what the button does.
+        let next_account = self.settings.accounts().nth(1).is_some() || action == ButtonAction::NextAccount;
         let other = chips()
             .child(choice(format!("{id}-account"), ButtonAction::Account, "Switch account".into()))
             .child(choice(format!("{id}-brightness"), ButtonAction::Brightness, "Brightness".into()))
+            .when(next_account, |d| {
+                d.child(choice(format!("{id}-next-account"), ButtonAction::NextAccount, "Next account".into()))
+            })
             .child(choice(format!("{id}-nothing"), ButtonAction::None, "Nothing".into()));
         div()
             .w_full()
@@ -2365,6 +2414,7 @@ fn action_icon(a: ButtonAction) -> &'static str {
         ButtonAction::ShiftTab | ButtonAction::Escape | ButtonAction::Chord(_) => "keyboard",
         ButtonAction::Brightness => "sun",
         ButtonAction::Account => "users",
+        ButtonAction::NextAccount => "users",
         ButtonAction::Media(MediaKey::PlayPause) => "play",
         ButtonAction::Media(MediaKey::Previous) => "skip-back",
         ButtonAction::Media(MediaKey::Next) => "skip-forward",
@@ -2374,8 +2424,9 @@ fn action_icon(a: ButtonAction) -> &'static str {
     }
 }
 
-/// The line under a keycap's action.
-fn action_hint(b: Button, a: ButtonAction) -> &'static str {
+/// The line under a keycap's action. `several`: two or more accounts are
+/// listed, so Next account has another to show.
+fn action_hint(b: Button, a: ButtonAction, several: bool) -> &'static str {
     match a {
         ButtonAction::None => "Unassigned",
         ButtonAction::Space if b.can_hold() => "Push to talk",
@@ -2383,6 +2434,8 @@ fn action_hint(b: Button, a: ButtonAction) -> &'static str {
         ButtonAction::Space | ButtonAction::Tab | ButtonAction::Enter | ButtonAction::Escape => "Key",
         ButtonAction::Brightness => "Cycles the brightness",
         ButtonAction::Account => "Shows the next account",
+        ButtonAction::NextAccount if several => "Shows the next account",
+        ButtonAction::NextAccount => "Needs two accounts",
         ButtonAction::Media(_) => "Media key",
         ButtonAction::Chord(c) if c.hold && b.can_hold() => "Shortcut, held",
         ButtonAction::Chord(_) => "Shortcut",
@@ -2661,6 +2714,16 @@ fn screensaver_label(a: ScreensaverAfter) -> &'static str {
     }
 }
 
+fn reset_time_label(r: ResetTime) -> &'static str {
+    match r {
+        ResetTime::Countdown => "Countdown",
+        // Not "Clock": that's the title clock's setting just above, which
+        // this doesn't need.
+        ResetTime::Time => "Time",
+        ResetTime::Both => "Both",
+    }
+}
+
 fn display_sleep_label(d: DisplaySleep) -> &'static str {
     match d {
         DisplaySleep::Off => "Off",
@@ -2785,6 +2848,33 @@ mod tests {
         cx.run_until_parked();
     }
 
+    // "Next account" needs another account to show: it's offered with two
+    // or more (a Codex home counts), or while it's what the button does.
+    #[gpui::test]
+    fn next_account_is_offered_with_two_accounts(cx: &mut TestAppContext) {
+        let paths = home("next");
+        let root = std::env::temp_dir().join(format!("cm-settings-next-{}", std::process::id()));
+        let (one, two) = (root.join("acct"), root.join("work"));
+        std::fs::create_dir_all(&two).unwrap();
+        let single = format!("config_dirs = {}\ncodex_dirs =\n", one.display());
+        let both = format!("config_dirs = {}, {}\ncodex_dirs =\n", one.display(), two.display());
+        let left = format!("{single}button_pwr = next-account\n");
+        for (config, offered) in [(single, false), (left, true), (both, true)] {
+            std::fs::write(&paths.config_file, &config).unwrap();
+            let p = paths.clone();
+            let (_, cx) = cx.add_window_view(move |_, cx| SettingsView::with_usb(p, Page::Device, false, cx));
+            cx.simulate_resize(gpui::size(px(2400.), px(1600.)));
+            click(cx, "button-pwr");
+            assert_eq!(cx.debug_bounds("button-pwr-next-account").is_some(), offered, "{config}");
+            if offered {
+                click(cx, "button-pwr-next-account");
+                assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("button_pwr = next-account"));
+            }
+        }
+        assert_eq!(action_hint(Button::Pwr, ButtonAction::NextAccount, true), "Shows the next account");
+        assert_eq!(action_hint(Button::Pwr, ButtonAction::NextAccount, false), "Needs two accounts");
+    }
+
     #[gpui::test]
     fn toggles_and_choices_write_the_config(cx: &mut TestAppContext) {
         let paths = home("cfg");
@@ -2810,6 +2900,8 @@ mod tests {
         assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("attention_anim = 30s"));
         click(cx, "pace-marker");
         assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("pace_marker = on"));
+        click(cx, "reset-time-2"); // Both
+        assert!(std::fs::read_to_string(&paths.config_file).unwrap().contains("reset_time = both"));
         // A keycap opens its editor; a choice saves and closes it.
         click(cx, "button-primary");
         click(cx, "button-primary-key-3"); // Enter

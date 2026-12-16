@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use gpui::{
     anchored, canvas, deferred, div, fill, percentage, point, prelude::*, px, relative, rgb, size, svg, Animation,
-    AnimationExt as _, AnyElement, AnyView, App, Bounds, ClickEvent, Corner, Div, ElementId, FocusHandle, Hsla,
-    KeyDownEvent, MouseButton, Pixels, Rgba, SharedString, Size, Stateful, Svg, Transformation, Window,
+    AnimationExt as _, AnyElement, AnyView, App, AvailableSpace, Bounds, ClickEvent, Corner, Div, ElementId,
+    FocusHandle, GlobalElementId, Hsla, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, Pixels, Rgba,
+    ShapedLine, SharedString, Size, Stateful, Style, Svg, TextAlign, Transformation, Window,
 };
 
 use super::theme::{Theme, FONT_BODY, FONT_DISPLAY, FONT_MONO, R_ITEM, R_M, R_PILL, R_S};
@@ -192,7 +193,7 @@ fn button_with(
         // A menu button's label (a choice, which can be long) truncates
         // when its row is short of room; other buttons keep their size.
         .map(|el| match menu {
-            Some(_) => el.flex_shrink().min_w_0().child(one_line(div().min_w_0()).child(label.into())),
+            Some(_) => el.flex_shrink().min_w_0().child(one_line(div().min_w_0(), label)),
             None => el.child(label.into()),
         })
         .when(menu.is_some(), |el| el.child(icon("chevron-down", 15., fg).flex_shrink_0().ml(px(6.)).mr(px(-4.))));
@@ -379,13 +380,155 @@ pub fn pill(t: &Theme, text: impl IntoElement, tone: Tone) -> impl IntoElement {
         .child(text)
 }
 
-/// One line of text that ends in an ellipsis when its box is short of room.
-/// Not `truncate()`: GPUI 0.2.2 measures nowrap text once and keeps that
-/// size, so text shrunk by its flex row afterwards is clipped mid-word with
-/// no ellipsis. Wrapping text is measured again at its final width, and
-/// `line_clamp(1)` holds it to one line, cut with the ellipsis.
-pub fn one_line<E: Styled>(el: E) -> E {
-    el.whitespace_normal().line_clamp(1).text_ellipsis()
+/// `el` holding one line of `text`, which ends in an ellipsis when `el` is
+/// short of room.
+///
+/// Not GPUI's own `text_ellipsis()`: gpui 0.2.2 cuts the text while it
+/// measures it and, doing so, shrinks the text's style runs to the cut
+/// length for every later measure of that frame
+/// (`update_runs_after_truncation`). Layout measures at 0 px before the
+/// final width, which cuts the text to "…" (3 bytes), so the final measure
+/// shapes only the text's first 3 bytes: "Most recent" drew as "Mos"
+/// however wide its box was. (gpui 0.3.0 cuts from a copy.) An
+/// [`Ellipsis`] asks layout for its whole width and cuts itself only when
+/// it paints, at the width it was given.
+pub fn one_line<E: Styled + ParentElement>(el: E, text: impl Into<SharedString>) -> E {
+    el.overflow_hidden().child(Ellipsis(text.into()))
+}
+
+/// A line of text that its row may shrink, cut to its width with an
+/// ellipsis when it paints (see [`one_line`]). It follows the inherited
+/// text style, `text_align` included.
+struct Ellipsis(SharedString);
+
+/// How far past its box an [`Ellipsis`] may run and still be drawn whole:
+/// one pixel of rounding, as at 1x the box can come out a pixel short of
+/// the width it asked for.
+const ELLIPSIS_SLACK: f32 = 1.;
+
+impl IntoElement for Ellipsis {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Ellipsis {
+    /// The whole text's shaped width.
+    type RequestLayoutState = Pixels;
+    type PrepaintState = Option<ShapedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        _: &mut App,
+    ) -> (LayoutId, Pixels) {
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let line_height = style.line_height_in_pixels(window.rem_size());
+        let run = style.to_run(self.0.len());
+        let whole = window.text_system().shape_line(self.0.clone(), font_size, &[run], None).width;
+        // The whole text's width, rounded up as GPUI's own text is, even as
+        // its min-content: a block parent sizes to that (a min-content of
+        // nothing left the Update page's menu button no room at all). Its
+        // parent's `overflow_hidden` still lets a flex row shrink it.
+        let wide = whole.ceil();
+        let measure = move |known: Size<Option<Pixels>>, space: Size<AvailableSpace>, _: &mut Window, _: &mut App| {
+            let width = match space.width {
+                AvailableSpace::Definite(room) => wide.min(room),
+                AvailableSpace::MinContent | AvailableSpace::MaxContent => wide,
+            };
+            size(known.width.unwrap_or(width), known.height.unwrap_or(line_height))
+        };
+        (window.request_measured_layout(Style::default(), measure), whole)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        whole: &mut Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<ShapedLine> {
+        let style = window.text_style();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        // Fresh runs every time: cutting the text cuts them too.
+        let mut runs = vec![style.to_run(self.0.len())];
+        // Cut only text that doesn't fit as shaped: `truncate_line` adds up
+        // each character's width, kerning left out, and would cut some
+        // text that fits.
+        let text = if *whole <= bounds.size.width + px(ELLIPSIS_SLACK) {
+            self.0.clone()
+        } else {
+            cx.text_system().line_wrapper(style.font(), font_size).truncate_line(
+                self.0.clone(),
+                bounds.size.width,
+                "…",
+                &mut runs,
+            )
+        };
+        // The runs cover the text they shape: runs shorter than their text
+        // are how gpui 0.2.2's own ellipsis drew "Mos".
+        debug_assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len(), "runs of {text:?}");
+        #[cfg(test)]
+        DRAWN.with(|d| d.borrow_mut().insert(self.0.to_string(), text.to_string()));
+        Some(window.text_system().shape_line(text, font_size, &runs, None))
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Pixels,
+        line: &mut Option<ShapedLine>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(line) = line.take() else { return };
+        let style = window.text_style();
+        let x = match style.text_align {
+            TextAlign::Left => bounds.left(),
+            TextAlign::Center => bounds.left() + (bounds.size.width - line.width) / 2.,
+            TextAlign::Right => bounds.right() - line.width,
+        };
+        let line_height = style.line_height_in_pixels(window.rem_size());
+        if let Err(e) = line.paint(point(x, bounds.top()), line_height, window, cx) {
+            log::warn!("couldn't draw {:?}: {e}", self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What each [`Ellipsis`] drew last, by its whole text.
+    static DRAWN: std::cell::RefCell<std::collections::HashMap<String, String>> = Default::default();
+}
+
+/// What the [`one_line`] holding `text` drew last (tests).
+#[cfg(test)]
+pub(crate) fn drawn(text: &str) -> Option<String> {
+    DRAWN.with(|d| d.borrow().get(text).cloned())
+}
+
+/// Forget what every [`one_line`] drew, so the next [`drawn`] reads a new
+/// frame (tests).
+#[cfg(test)]
+pub(crate) fn forget_drawn() {
+    DRAWN.with(|d| d.borrow_mut().clear());
 }
 
 /// How long each step of [`Dots`] shows.
@@ -838,6 +981,37 @@ mod tests {
         assert_eq!(usage_tone(79), Tone::Accent);
         assert_eq!(usage_tone(80), Tone::Bad);
         assert_eq!(usage_tone(100), Tone::Bad);
+    }
+
+    // `one_line` cuts a text only when it's wider than its box as shaped.
+    // GPUI's cutter adds up each character's width, kerning left out, and
+    // cuts once that sum (floored) passes the box; with real fonts the sum
+    // can run past a box the text fits in. The test text system has no
+    // kerning, so a box half a pixel short of the text stands in: the
+    // cutter alone would cut there, `one_line` draws it whole, and a box a
+    // pixel and a half short is cut.
+    #[gpui::test]
+    fn a_line_is_cut_only_when_it_does_not_fit(cx: &mut gpui::TestAppContext) {
+        // Every character is 0.6 em in the test text system: 6 px at 10 px,
+        // so this is 60 px.
+        const TEXT: &str = "0123456789";
+        struct Line(f32);
+        impl Render for Line {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                one_line(div().text_size(px(10.)).w(px(self.0)), TEXT)
+            }
+        }
+        for (width, whole) in [(80., true), (60., true), (59.5, true), (58.5, false)] {
+            forget_drawn();
+            let (_view, cx) = cx.add_window_view(move |_, _| Line(width));
+            cx.run_until_parked();
+            let shown = drawn(TEXT).unwrap_or_else(|| panic!("not drawn in {width} px"));
+            if whole {
+                assert_eq!(shown, TEXT, "in {width} px");
+            } else {
+                assert!(shown.ends_with('…') && shown.len() < TEXT.len() + '…'.len_utf8(), "in {width} px: {shown:?}");
+            }
+        }
     }
 
     #[gpui::test]

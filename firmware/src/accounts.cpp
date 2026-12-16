@@ -7,7 +7,7 @@
 
 static AcctNumbers slots[ACCT_SLOTS];
 static int n_slots = 0;
-static int count   = 0;    // accounts the app has (`an`); < 2 = switching off
+static int count   = 0;    // accounts the app has (`ac`); < 2 = switching off
 static int app_idx = -1;   // the account the app's main numbers are (`ai`)
 static int view    = -1;   // the account chosen here; -1 = the app's
 

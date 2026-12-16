@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 enum ble_state_t {
@@ -17,6 +18,7 @@ void ble_clear_bonds(void);
 bool ble_is_bonded(void);      // a computer is paired (it reconnects on its own)
 void ble_print_status(void);   // serial `ble`: state, bonds, owner, peers
 void ble_disconnect_all(void); // serial `disconnect`: drop every link
+void ble_hold_advertising(void); // stop advertising until the restart (a finished update)
 bool ble_has_data(void);
 // An AUTH write (account token or WiFi network, cloud.h) is waiting.
 bool ble_has_auth(void);
@@ -28,6 +30,9 @@ void ble_send_ack(void);
 void ble_send_nack(void);
 void ble_send_dismiss(void);   // TX {"dismiss":true}: the user ended the alert on the device
 void ble_send_view(int idx);   // TX {"view":N}: the user chose account N on the device
+// A firmware-update reply (ota_proto.h) on TX to `conn` (0xFFFF: every subscriber).
+void ble_ota_reply(const uint8_t* data, size_t len, uint16_t conn);
+void ble_send_next_account(void); // TX {"next":true}: a button asked for the next account
 void ble_request_refresh(void);
 
 void ble_set_battery_level(int pct);

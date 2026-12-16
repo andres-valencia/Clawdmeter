@@ -119,6 +119,16 @@ pub struct Payload {
     /// draws its Codex screen); absent for Claude.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pv: Option<String>,
+    /// The shown account's name ([`account_name`], `~/.codex`): the device
+    /// names it for a moment when it changes (and now and then as a
+    /// reminder), and starts its rate math over on another account's
+    /// numbers. Sent with two or more accounts; absent with one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub an: Option<String>,
+    /// 1 = that account is the most recent one (the app picks it), not a
+    /// chosen one: the device shows "Auto: <name>". Only with `an`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub al: Option<u8>,
     /// Codex reset credits held. Absent when unknown: no Resets card.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rc: Option<u32>,
@@ -138,9 +148,23 @@ pub struct Payload {
     /// Local wall-clock epoch (UTC epoch shifted by the local offset).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub t: Option<i64>,
-    /// Hour format, 12 or 24.
+    /// Hour format, 12 or 24: the title clock's (`t`), else the reset lines' (`lt`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tf: Option<u8>,
+    /// Local wall-clock epoch for the reset lines alone, sent instead of `t`
+    /// while the title clock is off and `rt` asks for the time. Older
+    /// firmware ignores it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lt: Option<i64>,
+    /// Minutes the local clock moves before the session reset, a
+    /// daylight-saving change ([`clock_shift`]): the device adds it to the
+    /// reset's wall-clock time. Sent only when not 0, while `rt` asks for
+    /// the time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub so: Option<i32>,
+    /// The same before the weekly reset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wo: Option<i32>,
     /// 1 = the session-reset chime may sound.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub c: Option<u8>,
@@ -185,6 +209,11 @@ pub struct Payload {
     /// value it got.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pm: Option<u8>,
+    /// How the meters say when a window resets
+    /// ([`crate::config::ResetTime::code`]): 0 the countdown, 1 the clock
+    /// time, 2 both. The device keeps the last value it got.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rt: Option<u8>,
     /// Minutes of quiet before Clawd's face covers the meters, 0 = never.
     /// The device keeps the last value it got.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -225,15 +254,16 @@ pub struct Payload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fc: Option<Rgb>,
     /// Which account these numbers are: its position in `config_dirs`. Sent
-    /// with `an`, `al` and `o` only when several accounts are configured.
+    /// with `ac`, `at` and `o` only when several accounts are configured
+    /// (this fork; upstream's `an`/`al` name the account for its own button).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai: Option<u8>,
-    /// How many accounts are configured.
+    /// How many accounts are configured (this fork).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub an: Option<u8>,
+    pub ac: Option<u8>,
     /// The shown account's label (ASCII, at most [`ACCOUNT_LABEL_MAX`]).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub al: Option<String>,
+    pub at: Option<String>,
     /// The app can't read the shown account (this fork; an `o` entry's `f`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub af: Option<u8>,
@@ -245,16 +275,62 @@ pub struct Payload {
 
 /// Every key [`Payload`] can emit, in serialization order.
 pub const PAYLOAD_KEYS: &[&str] = &[
-    "s", "sr", "w", "wr", "wf", "st", "acct", "pv", "rc", "rx", "tp", "pd", "rd", "t", "tf", "c", "ok", "b", "m", "x",
-    "a", "e", "es", "n", "rp", "lv", "aa", "pm", "ss", "pk", "ds", "qs", "qe", "k1", "k2", "k3", "th", "fc", "ai",
-    "an", "al", "af", "o",
+    "s", "sr", "w", "wr", "wf", "st", "acct", "pv", "an", "al", "rc", "rx", "tp", "pd", "rd", "t", "tf", "lt", "so",
+    "wo", "c", "ok", "b", "m", "x", "a", "e", "es", "n", "rp", "lv", "aa", "pm", "rt", "ss", "pk", "ds", "qs", "qe",
+    "k1", "k2", "k3", "th", "fc", "ai", "ac", "at", "af", "o",
 ];
 
 /// The fast-clock keys added in v0.4 (old firmware ignores them).
 pub const ADDITIVE_KEYS: &[&str] = &["a", "e", "es", "n", "rp"];
 
+/// The longest account name the device gets (`an`; its buffer holds 24).
+pub const ACCOUNT_NAME_MAX: usize = 24;
+
+/// The most reset dates (`rx`) a device shows: its Resets card has six
+/// chips (`MAX_RESET_CHIPS` in the firmware's `ui.cpp`), and with more
+/// credits than cells it shows one fewer and "+N more" from `rc`.
+pub const RX_DEVICE_MAX: usize = 6;
+
+/// An account's name for the device (`an`): its folder as the app writes it
+/// (`~/.codex` under `home`, else the whole path, with `/`), printable
+/// ASCII (anything else `?`, as the device's status font has those), at
+/// most [`ACCOUNT_NAME_MAX`] bytes: a longer one keeps its end after `..`.
+pub fn account_name(dir: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    let name = match home.and_then(|h| dir.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.to_string_lossy().replace('\\', "/")),
+        None => dir.to_string_lossy().replace('\\', "/"),
+    };
+    let ascii: String = name.chars().map(|c| if (' '..='~').contains(&c) { c } else { '?' }).collect();
+    if ascii.len() <= ACCOUNT_NAME_MAX {
+        ascii
+    } else {
+        format!("..{}", &ascii[ascii.len() - (ACCOUNT_NAME_MAX - 2)..])
+    }
+}
+
+/// Minutes the local clock in `tz` moves between `now` and `at` (`so`/`wo`):
+/// the offset in force at `at` less today's, e.g. -60 across the change back
+/// to winter time. `None` when it doesn't move.
+pub fn clock_shift<Tz: TimeZone>(at: DateTime<Utc>, now: DateTime<Utc>, tz: &Tz) -> Option<i32> {
+    use chrono::Offset;
+    let offset = |t: DateTime<Utc>| t.with_timezone(tz).offset().fix().local_minus_utc();
+    Some((offset(at) - offset(now)) / 60).filter(|&m| m != 0)
+}
+
+/// From the reset's nearest minute to the whole second of `now` that `t` /
+/// `lt` carry. The device draws the reset time as that second plus these
+/// minutes, rounded to the minute, which lands on the reset's minute at
+/// every second of a write only when the reset is a whole minute: Claude's
+/// fall a fraction short of one (`01:59:59.879`), Codex's on any second.
 fn minutes_until(at: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
-    minutes_left((at - now).num_seconds())
+    minutes_left(reset_minute(at) - now.timestamp())
+}
+
+/// A reset as unix seconds, at its nearest whole minute, as `minutes_until`
+/// counts to it, so the app's own countdowns agree with the device's.
+pub fn reset_minute(at: DateTime<Utc>) -> i64 {
+    (at.timestamp_millis() + 30_000).div_euclid(60_000) * 60
 }
 
 /// Whole minutes in `secs`, as the device is sent them (`sr`, `wr`):
@@ -418,6 +494,9 @@ impl Payload {
             Some(win) => (win.pct, win.resets_at.map_or(-1, |t| minutes_until(t, now))),
             None => (0, -1),
         };
+        let shift = |win: &Option<crate::usage::Window>| {
+            win.as_ref().and_then(|w| w.resets_at).and_then(|t| clock_shift(t, now, tz))
+        };
         // No 5-hour limit: `s`/`sr` stay "not started", so firmware that
         // doesn't know "week" draws exactly what it always did; newer
         // firmware shows `w`/`wr` alone and follows the week.
@@ -427,6 +506,9 @@ impl Payload {
             sr: Some(sr),
             w: Some(w),
             wr: Some(wr),
+            // Dropped by the engine unless `rt` asks for the time.
+            so: if sr > 0 { shift(&r.session) } else { None },
+            wo: if wr > 0 { shift(&r.week) } else { None },
             // Fable is Claude's: a Codex payload never carries `wf`.
             wf: r.fable().filter(|_| r.provider == Provider::Claude).map(|f| f.pct),
             st: Some(st.to_owned()),
@@ -478,12 +560,22 @@ impl Payload {
         serde_json::to_string(self).expect("payload serializes")
     }
 
-    /// JSON for one write of at most `limit` bytes: shorten the alert message,
-    /// then drop it, until it fits (Python daemon's `encode_payload`); then
-    /// drop the other accounts (`o`), last first.
+    /// JSON for one write of at most `limit` bytes: drop the reset dates
+    /// past the [`RX_DEVICE_MAX`] the device shows, the latest first, then
+    /// shorten the alert message, then drop it, until it fits (Python
+    /// daemon's `encode_payload`). The device counts the dates it wasn't
+    /// sent in its "+N more" from `rc`, so its Resets card looks the same.
+    /// This fork: then drop the other accounts (`o`), last first.
     pub fn encode(&self, limit: usize) -> Vec<u8> {
-        let mut data = self.to_json().into_bytes();
         let mut p = self.clone();
+        let mut data = p.to_json().into_bytes();
+        while data.len() > limit {
+            match p.rx.as_mut() {
+                Some(rx) if rx.len() > RX_DEVICE_MAX => rx.truncate(rx.len() - 1),
+                _ => break,
+            }
+            data = p.to_json().into_bytes();
+        }
         let mut msg = p.m.clone().unwrap_or_default();
         while data.len() > limit && !msg.is_empty() {
             let over = data.len() - limit;
@@ -519,6 +611,55 @@ mod tests {
 
     fn at(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn a_daylight_saving_change_before_a_reset_is_sent_as_its_shift() {
+        use chrono_tz::America::Los_Angeles;
+        // Sat 31 Oct 2026, noon PDT (UTC-7). The session resets the same
+        // afternoon; the week Thu 5 Nov 05:00Z, after the change to PST
+        // (UTC-8): Wed 4 Nov 9:00pm, not 10:00pm.
+        let now = at("2026-10-31T19:00:00Z");
+        let reading = UsageReading {
+            session: Some(Window { pct: 10, resets_at: Some(at("2026-10-31T22:59:59.879Z")) }),
+            week: Some(Window { pct: 20, resets_at: Some(at("2026-11-05T05:00:00Z")) }),
+            ..Default::default()
+        };
+        let p = Payload::from_reading_in(&reading, now, &Los_Angeles);
+        assert_eq!((p.so, p.wo), (None, Some(-60)));
+        // What the device draws (`reset_time.cpp`), from `lt` (now, PDT).
+        let lt = now.timestamp() - 7 * 3600;
+        let drawn = (lt + p.wr.unwrap() * 60 + 29) / 60 * 60 + i64::from(p.wo.unwrap()) * 60;
+        let wall = chrono::NaiveDateTime::parse_from_str("2026-11-04 21:00", "%Y-%m-%d %H:%M").unwrap();
+        assert_eq!(drawn, wall.and_utc().timestamp());
+        // A due window carries none.
+        let due = UsageReading { week: Some(Window { pct: 20, resets_at: Some(now) }), ..reading };
+        assert_eq!(Payload::from_reading_in(&due, now, &Los_Angeles).wo, None);
+    }
+
+    #[test]
+    fn a_reset_off_the_minute_reads_as_its_nearest_minute_at_every_second() {
+        // The device's reset time: (t + mins * 60 + 29) / 60 * 60
+        // (`reset_time.cpp`), `t` the write's whole second. Claude's endpoint
+        // resets fall just short of the minute; Codex's on any second.
+        let two = at("2026-11-07T02:00:00Z").timestamp();
+        for (reset, minute) in [
+            ("2026-11-07T01:59:59.879601+00:00", two),
+            ("2026-11-07T02:00:04Z", two),
+            ("2026-11-07T02:00:29.9Z", two),
+            ("2026-11-07T02:00:30Z", two + 60),
+            ("2026-11-07T02:00:45Z", two + 60),
+        ] {
+            let reset = at(reset);
+            for back in 91..4 * 3600 {
+                // A fraction into the second, as a real write's clock is.
+                let now = DateTime::from_timestamp(two - back, 700_000_000).unwrap();
+                let mins = minutes_until(reset, now);
+                assert_eq!((now.timestamp() + mins * 60 + 29) / 60 * 60, minute, "{reset}, {back} s before");
+            }
+            // The app's own countdowns count to the same minute.
+            assert_eq!(reset_minute(reset), minute);
+        }
     }
 
     fn p(json: &str) -> Payload {
@@ -731,7 +872,7 @@ mod tests {
         assert!(v.get("m").is_none());
         // The other accounts go last, one at a time, once the message is gone.
         let other = |i| OtherAccount { i, l: "Work".into(), acct: Some("pro".into()), ..Default::default() };
-        let two = Payload { o: Some(vec![other(1), other(2)]), ..base };
+        let two = Payload { o: Some(vec![other(1), other(2)]), ..base.clone() };
         let all = two.to_json().len();
         let v: serde_json::Value = serde_json::from_slice(&two.encode(all)).unwrap();
         assert_eq!(v["o"].as_array().unwrap().len(), 2);
@@ -740,6 +881,17 @@ mod tests {
         assert_eq!(v["o"][0]["i"], 1);
         let v: serde_json::Value = serde_json::from_slice(&two.encode(40)).unwrap();
         assert!(v.get("o").is_none());
+        // Reset dates past the six the device shows go before the message,
+        // the latest first, and never below six.
+        let dates: Vec<String> = (1..=10).map(|d| format!("Dec {d}")).collect();
+        let codex = Payload { m: Some("Permission".into()), rc: Some(10), rx: Some(dates.clone()), ..base };
+        let full = codex.to_json().len();
+        let v: serde_json::Value = serde_json::from_slice(&codex.encode(full - 20)).unwrap();
+        assert_eq!((v["m"].as_str(), v["rx"].as_array().unwrap().len()), (Some("Permission"), 7));
+        assert_eq!(v["rx"][6], "Dec 7", "the soonest kept");
+        let v: serde_json::Value = serde_json::from_slice(&codex.encode(full - 40)).unwrap();
+        assert_eq!(v["rx"].as_array().unwrap().len(), RX_DEVICE_MAX);
+        assert!(v["m"].as_str().unwrap_or_default().len() < "Permission".len(), "then the message: {v}");
     }
 
     #[test]
@@ -755,6 +907,19 @@ mod tests {
             serde_json::to_string(&o).unwrap(),
             r#"{"i":1,"l":"Work","s":15,"sr":80,"w":6,"wr":8180,"acct":"pro"}"#
         );
+    }
+
+    // The six dates the app keeps are as many as the device's Resets card
+    // has chips.
+    #[test]
+    fn rx_device_max_matches_firmware() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../firmware/src/ui.cpp");
+        let Ok(src) = std::fs::read_to_string(&ui) else {
+            eprintln!("firmware source not found at {}; skipping", ui.display());
+            return;
+        };
+        let define = format!("#define MAX_RESET_CHIPS {RX_DEVICE_MAX}");
+        assert!(src.lines().any(|l| l.trim() == define), "MAX_RESET_CHIPS changed");
     }
 
     // A Codex account: the usage keys as a Claude account's (weekly-only is
@@ -813,11 +978,31 @@ mod tests {
         assert!(!j.contains("pv") && !j.contains("\"rc\""), "{j}");
     }
 
+    // The device's account name: the folder as the app writes it, ASCII,
+    // at most 24 bytes with the end kept.
+    #[test]
+    fn account_names() {
+        use std::path::Path;
+        let home = Some(Path::new("/home/u"));
+        assert_eq!(account_name(Path::new("/home/u/.codex"), home), "~/.codex");
+        assert_eq!(account_name(Path::new("/home/u"), home), "~");
+        assert_eq!(account_name(Path::new("/srv/claude"), home), "/srv/claude");
+        assert_eq!(account_name(Path::new("/home/u/.codex"), None), "/home/u/.codex");
+        assert_eq!(account_name(Path::new("/home/u/caf\u{e9}"), home), "~/caf?");
+        // A Windows-style separator reads as `/`, as the app writes folders.
+        assert_eq!(account_name(Path::new("/srv/a\\b"), None), "/srv/a/b");
+        let long = account_name(Path::new("/home/u/.claude-work-account-with-a-long-name"), home);
+        assert_eq!(long, "..count-with-a-long-name");
+        assert_eq!(long.len(), ACCOUNT_NAME_MAX);
+    }
+
     /// Each kind of payload with every field it can carry at its widest,
     /// the longest alert line and three shortcuts still fits the app's
     /// 500-byte write without trimming `m`. The kinds don't mix: only
     /// Claude's carries `wf`/`fc`, only Codex's `pv`/`rc`/`rx`, and only a
-    /// spend-only account's `tp`/`pd`/`rd`.
+    /// spend-only account's `tp`/`pd`/`rd`. Any of them names its account
+    /// (`an`, `al`) with two or more. A Codex one with ten reset dates
+    /// gives up the four the device has no chips for (`RX_DEVICE_MAX`).
     #[test]
     fn widest_payload_fits() {
         let chord = 0x1_1F73; // hold, all four modifiers, F24
@@ -828,6 +1013,8 @@ mod tests {
             wr: Some(10_080),
             st: Some("overage".into()),
             acct: Some("week".into()),
+            an: Some("x".repeat(ACCOUNT_NAME_MAX)),
+            al: Some(1),
             t: Some(9_999_999_999),
             tf: Some(24),
             c: Some(1),
@@ -843,6 +1030,7 @@ mod tests {
             lv: Some(5),
             aa: Some(120),
             pm: Some(1),
+            rt: Some(2),
             ss: Some(30),
             pk: Some(1),
             ds: Some(1),
@@ -865,9 +1053,26 @@ mod tests {
         let spend =
             Payload { acct: Some("ent".into()), tp: Some(100), pd: Some(31), rd: Some("Sep 30".into()), ..common };
         for pl in [claude, codex, spend] {
-            let json = pl.to_json();
-            assert!(json.len() < 500, "{} bytes: {json}", json.len());
-            assert_eq!(pl.encode(500), json.into_bytes());
+            // A daylight-saving change before both resets adds `so`/`wo`.
+            // The Codex write then runs past 500 and gives up the end of the
+            // alert text, never the shift, the chime or a date the device shows.
+            let dst = Payload { so: Some(-60), wo: Some(-60), ..pl.clone() };
+            let data = dst.encode(500);
+            assert!(data.len() <= 500, "{} bytes with so/wo", data.len());
+            let v: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!((v["so"].as_i64(), v["wo"].as_i64(), v["b"].as_i64()), (Some(-60), Some(-60), Some(1)));
+            let m = v["m"].as_str().unwrap_or_default();
+            assert!(pl.m.as_deref().unwrap().starts_with(m.trim_end_matches("...")), "{m:?}");
+            assert!(v["rx"].as_array().is_none_or(|rx| rx.len() >= RX_DEVICE_MAX));
+
+            let data = pl.encode(500);
+            assert!(data.len() <= 500, "{} bytes", data.len());
+            // Everything as it was but the dates past the device's six.
+            let v: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            let kept = v["rx"].as_array().map(Vec::len);
+            assert!(kept.is_none_or(|n| n >= RX_DEVICE_MAX), "{kept:?} dates");
+            let sent = Payload { rx: pl.rx.clone().map(|rx| rx[..kept.unwrap()].to_vec()), ..pl };
+            assert_eq!(String::from_utf8(data).unwrap(), sent.to_json());
         }
     }
 
@@ -882,6 +1087,8 @@ mod tests {
             st: Some("allowed".into()),
             acct: Some("pro".into()),
             pv: Some("codex".into()),
+            an: Some("~/.codex".into()),
+            al: Some(1),
             rc: Some(3),
             rx: Some(vec!["Dec 1".into()]),
             tp: Some(1),
@@ -889,6 +1096,9 @@ mod tests {
             rd: Some("Oct 1".into()),
             t: Some(5),
             tf: Some(24),
+            lt: Some(6),
+            so: Some(60),
+            wo: Some(-60),
             c: Some(1),
             ok: true,
             b: Some(1),
@@ -902,6 +1112,7 @@ mod tests {
             lv: Some(3),
             aa: Some(120),
             pm: Some(1),
+            rt: Some(2),
             ss: Some(0),
             pk: Some(0),
             ds: Some(1),
@@ -913,8 +1124,8 @@ mod tests {
             th: Some(Palette::default()),
             fc: Some(Palette::default().fable()),
             ai: Some(0),
-            an: Some(2),
-            al: Some("Home".into()),
+            ac: Some(2),
+            at: Some("Home".into()),
             af: Some(1),
             o: Some(vec![OtherAccount { i: 1, l: "Work".into(), acct: Some("pro".into()), ..Default::default() }]),
         };

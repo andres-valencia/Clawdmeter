@@ -38,7 +38,7 @@ pub struct BoardInfo {
 }
 
 /// Every hardware env in `firmware/platformio.ini` (not `sim` / `native`).
-pub const BOARDS: [BoardInfo; 33] = [
+pub const BOARDS: [BoardInfo; 35] = [
     BoardInfo {
         env: "waveshare_amoled_216",
         name: "AMOLED 2.16",
@@ -292,6 +292,18 @@ pub const BOARDS: [BoardInfo; 33] = [
         buttons: &[(Button::Primary, "BOOT"), (Button::Pwr, "PWR")],
     },
     BoardInfo {
+        env: "waveshare_epaper_154_c6",
+        name: "ePaper 1.54 (C6)",
+        product: "Waveshare ESP32-C6-ePaper-1.54",
+        width: 200,
+        height: 200,
+        buy_url: "https://www.waveshare.com/esp32-c6-epaper-1.54.htm?&aff_id=149786",
+        summary: "200×200 · e-paper · ESP32-C6",
+        chip: "ESP32-C6",
+        pwr_button: true,
+        buttons: &[(Button::Primary, "BOOT"), (Button::Pwr, "PWR")],
+    },
+    BoardInfo {
         env: "lilygo_t_display_s3",
         name: "T-Display S3",
         product: "LILYGO T-Display S3",
@@ -430,6 +442,18 @@ pub const BOARDS: [BoardInfo; 33] = [
         width: 466,
         height: 466,
         buy_url: "https://www.waveshare.com/esp32-s3-touch-amoled-1.75c.htm?aff_id=149786",
+        summary: "466×466 · round",
+        chip: "ESP32-S3",
+        pwr_button: true,
+        buttons: &[(Button::Primary, "BOOT"), (Button::Pwr, "PWR")],
+    },
+    BoardInfo {
+        env: "waveshare_amoled_175",
+        name: "AMOLED 1.75",
+        product: "Waveshare ESP32-S3-Touch-AMOLED-1.75",
+        width: 466,
+        height: 466,
+        buy_url: "https://www.waveshare.com/esp32-s3-touch-amoled-1.75.htm?aff_id=149786",
         summary: "466×466 · round",
         chip: "ESP32-S3",
         pwr_button: true,

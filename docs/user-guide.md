@@ -92,6 +92,47 @@ the flasher reports serial-port permission problems and how to resolve them.
 For a browser-based flash, download the board's merged `<env>-<version>.bin`
 from the release. In Chrome or Edge, open [Espressif's web flasher](https://espressif.github.io/esptool-js/),
 connect the board, select the image at address `0x0`, and choose **Program**.
+The web flasher does not check that the image matches the chip on your board.
+Pick the image for your exact board. For example, the S3 and C6 ePaper-1.54
+boards look alike but need different images.
+
+### Update over Bluetooth
+
+Once a board runs firmware that supports it, later updates need no cable.
+With the board connected over Bluetooth, open **Flash** (or follow the
+update notice in the tray or on the Overview): the page leads with **Update
+over Bluetooth**, naming the board, the version it runs and the latest
+release, with connecting a USB cable as the other way. Choose **Update to
+…**, then **Install**. The board asks first ("Update firmware?"): tap its
+screen, or press one of its buttons twice, within 30 seconds. If it goes
+unanswered, wait half a minute before trying again. The app then sends
+the firmware over the existing Bluetooth link, the board shows a progress
+screen, checks the firmware, and restarts into it; the app then confirms the
+new version once the board reconnects. Expect a minute or a few, depending
+on the computer's Bluetooth. Pairing and settings are kept.
+
+- The **Device** page shows **Updates over Bluetooth** next to the
+  connection for a board that takes them; its **Update firmware** button
+  opens Flash.
+- The first firmware with Bluetooth updates has to be installed over USB.
+  Until then the Flash page says so under the USB prompt.
+- Boards with 4 MB of flash (the Sunton ESP32-2432S024C and ESP32-2432S028R,
+  and the non-touch Waveshare ESP32-C6-LCD-1.47) have no room for a second
+  copy of the firmware and update over USB only.
+- The RGB-panel boards (Waveshare ESP32-S3-Touch-LCD-4, LCD-2.1 and LCD-2.8C,
+  the 4848S040 and the SenseCap Indicator D1L) update over USB only for now:
+  writing flash pauses their screen refresh, and a Bluetooth update hasn't
+  been tested on one yet.
+- Keep the board on and near the computer. If the transfer stops partway
+  (the link drops, you choose **Cancel**, or the board loses power), the
+  board keeps the firmware it had.
+- The new firmware is kept once the board has reconnected to your computer
+  and taken the app's first update (or a minute after reconnecting). If it
+  can't get that far, turn the board off and on: it goes back to the
+  previous firmware. A USB flash always works as a fallback.
+- Only the computer the board is paired with can start an update, only with
+  firmware built for that board, and only after someone allows it on the
+  board itself. Nothing is installed without that tap or press.
 
 ## Pair over Bluetooth
 
@@ -271,6 +312,13 @@ the line, amber when it's ahead, and red at the limit. Off (the default),
 the bars go amber at 50% and red at 80%. A bar with no reset time yet keeps
 those colours, and spend-capped accounts are unchanged.
 
+**Reset time** sets how the meters say when usage resets: the countdown
+("Resets in 4h 16m", the default), the time ("Resets at 4:40pm", or
+"Resets Thu 9:00pm" a day or more out), or both ("Resets 4h 16m (4:40pm)").
+It follows the **Clock**'s 12 or 24 hours, or this computer's while the
+clock is off. On a board whose cards are too narrow for a line with both, it
+shows the time alone, and the countdown where even the time doesn't fit.
+
 **Colors** sets the board's palette. **System theme**, the default, follows
 this computer's light or dark mode: the board shows **Dark** (its own
 palette) or **Light** and switches within a couple of seconds when the mode
@@ -316,14 +364,22 @@ one whose usage increased most recently (weekly usage, on an account with no
 5-hour limit). To keep one account on the device, pick it in the drop-down
 at the top right of the Overview, or under **Show on device** in the tray
 menu (its title names the current choice); the device switches within a couple of seconds and stays on it. Pick
-**Most recent** to go back. With a single account neither shows. While the
+**Most recent** to go back. With a single account neither shows. A
+board button set to **Next account** (see Buttons) steps through the same
+choices as the drop-down: **Most recent**, then each account, round again
+(an account that can't be read is passed over). When the account on the
+device changes, the board names it on its status line for a few seconds, as
+`Auto: ~/.claude` for the most recent account, and every now and then it
+shows the name there instead of one of its words, so a glance tells you
+whose numbers they are. Boards with the minimal display don't, and with a
+single account nothing changes. While the
 chosen account can't be read (not checked yet, its last three checks
 failed, or a Codex account's sign-in has ended), the device shows the automatic choice
-instead, and goes back to the chosen account once it reads. The board can't
-tell two Claude accounts apart yet: after a switch between them it may take
-a drop in usage for a reset (the reset chime, if it's on, and Clawd's
-reaction) and a rise for heavy use. Automatic switching between Claude
-accounts does the same.
+instead, and goes back to the chosen account once it reads. A switch
+between Claude accounts doesn't read as a reset or as heavy use on the
+board. Firmware older than this change can still take the drop for a reset
+and play the reset chime, and so can a board told about two folders whose
+names end in the same 22 characters.
 
 **Codex accounts (a trial).** With the Codex CLI signed in to ChatGPT, its
 folder (`~/.codex`, or `$CODEX_HOME`) is picked up as an account on its own;
@@ -469,11 +525,15 @@ Click one to change it:
   hold the button; the others are tapped once per press.
 - **Media**: Play/Pause, Previous, Next, Volume down, Volume up or Mute.
   Volume repeats while you hold the button.
-- **Other**: **Switch account** shows the next Claude account when several
-  are configured (with one, the button does what it does in upstream: BOOT
-  Space, the second button Shift+Tab, PWR brightness); **Brightness** cycles
-  the screen brightness, so a board without a PWR button can have one;
-  **Nothing** leaves the button to wake the screen.
+- **Other**: **Switch account** (this fork) shows the next Claude account
+  when several are configured, on the board itself, so it also works while
+  the computer is away (with one, the button does what it does in upstream:
+  BOOT Space, the second button Shift+Tab, PWR brightness); **Next account**
+  (upstream's) asks the app for the next choice in the Overview's drop-down,
+  so it needs the computer connected; **Brightness** cycles the screen
+  brightness, so a board without a PWR button can have one; **Nothing**
+  leaves the button to wake the screen. In this fork the board doesn't name
+  the account on its status line: the first meter's label already does.
 - **Shortcut**: a keyboard shortcut of your own. Click the shortcut field
   (or Record) and press the keys, such as Ctrl+Shift+M or Cmd+Shift+M for
   Teams mute, Alt+A for Zoom, or Win+Alt+K for the Windows 11 microphone.
@@ -531,6 +591,7 @@ seconds and preserves comments and unknown keys when saving.
 | `liveliness` | `3` | How lively Clawd is, `1` (No-nonsense) to `5` (All-nonsense). Set with **Animation silliness** on the Device page. |
 | `attention_anim` | `2m` | How long Clawd points and waves for an alert: `off`, `10s`, `30s` or `2m`. The alert itself is unchanged. Set with **Attention animation** on the Device page. |
 | `pace_marker` | `off` | `on` marks the elapsed share of each usage window on the device's bars and colours them by pace. Set with **Pace marker** on the Device page. |
+| `reset_time` | `countdown` | How the device's reset lines read: `countdown`, `time` (the time of the reset) or `both`. Set with **Reset time** on the Device page. |
 | `screensaver` | `10m` | How long the device sits quiet before Clawd's face covers the meters: `2m`, `5m`, `10m`, `30m`, or `off` for never. Set with **Screensaver** on the Device page. |
 | `tap_face` | `on` | `off` stops a tap on the meters from bringing Clawd's face up. Set with **Face on tap** on the Device page. |
 | `display_sleep` | `off` | When the device's panel goes dark on its own while plugged in: `quiet` through the quiet hours, `computer` while the Bluetooth link to the computer is down (it is asleep, off or out of range). Set with **Display sleep** on the Device page. |
@@ -635,6 +696,9 @@ device address to try first.
   to use a window instead.
 - **Cannot write firmware:** check the USB data cable and follow the Flash
   page's serial-port permission instructions.
+- **A Bluetooth update stops or doesn't start:** keep the board close to the
+  computer and check that Clawdmeter is running in the menu bar or tray (the
+  update goes over its link), then retry. A USB flash always works.
 - **Cannot reconnect:** check pairing in your OS's Bluetooth settings.
   On the LCD-4, hold the pairing hint on the touchscreen for five seconds
   to clear pairing; its PWR key is a hardware reset.

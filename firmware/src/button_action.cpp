@@ -39,6 +39,7 @@ ButtonBinding button_action_decode(int32_t v) {
         case BTN_ACT_ESCAPE:     return key(0x29, 0x00, false);
         case BTN_ACT_BRIGHTNESS: b.kind = BTN_KIND_BRIGHTNESS; return b;
         case BTN_ACT_ACCOUNT:    b.kind = BTN_KIND_ACCOUNT; return b;
+        case BTN_ACT_NEXT_ACCOUNT: b.kind = BTN_KIND_NEXT_ACCOUNT; return b;
         default: break;
     }
     if (v & BTN_ACT_KEY_FLAG) {

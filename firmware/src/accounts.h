@@ -2,7 +2,7 @@
 #include "data.h"
 
 // Several accounts on one device. The app names the account its numbers
-// belong to (`ai` of `an`, labelled `al`) and sends the others' latest
+// belong to (`ai` of `ac`, labelled `at`) and sends the others' latest
 // numbers along (`o`). This module keeps them all, so the account button can
 // show any of them at once, with or without the app, and remembers which one
 // the user chose (the view).

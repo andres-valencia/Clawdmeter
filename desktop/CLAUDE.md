@@ -79,8 +79,18 @@ is faked behind `FlashHardware`.
   via `blueutil`, bonded fallbacks (macOS: the cached CoreBluetooth
   identifier, a pending connect that completes once the board advertises;
   Windows: PnP / `CLAWDMETER_BLE_ADDRESS`).
+  Each connect reads INFO (`DeviceInfo`: env, version, update slot). `ota`
+  has the update frames, replies and the sender's window (`Sender`);
+  `Updater` (from `DeviceLink::updater`) sends an image over the link, its
+  replies routed from TX by the forwarder; a write without response that
+  stalls with the link up (CoreBluetooth stops signalling it may send) makes
+  it send the rest with response. `--example ota -- <image> [--with-response]`
+  pushes one without the app, for hardware testing. After BEGIN the board answers
+  CONFIRM and waits for a tap or press (`UpdateProgress::Confirming`,
+  status `confirming`, the Flash step says "Allow the update on the board").
 - `clawdmeter-flash`: downloads the release `manifest.json`, matches boards by
-  chip + flash size, writes with espflash.
+  chip + flash size, writes with espflash. `device::app_image` cuts the app
+  partition out of a merged image (what a Bluetooth update sends).
 - `clawdmeter-app`: the `clawdmeter` binary. Tray (`tray/`, ksni on Linux;
   on macOS the menu is one AppKit panel, `tray/mac_menu.rs`, put into
   muda's NSMenu: the device's home screen, a reload button in its corner,
@@ -127,7 +137,17 @@ is faked behind `FlashHardware`.
   `StatusSnapshot::spend` marks a spend-capped account, drawn as one Spend
   meter in the panel, the rows and the Overview),
   window (`ui/`), `daemon.rs` (drives the engine on its own thread: 0.5 s
-  tick, config re-read every 5 s and on `Command::ReloadSettings`),
+  tick, config re-read every 5 s and on `Command::ReloadSettings`; saves
+  the board's INFO as the firmware record on connect; runs a Bluetooth
+  update on `Command::UpdateFirmware`, with no payload writes while it
+  streams, then `restart_check` each tick: done once INFO shows the new
+  version and the link held 20 s after the board acked a payload
+  (`DeviceEvent::Ack`: it parsed, so the board keeps the image; a write alone
+  can be dropped), or the link alone 75 s, past the board's own minute with
+  no payload (`CONFIRM_AFTER_MS`); the old
+  version 20 s after DONE means it went back; no INFO in 2 min fails; a
+  board that already ran that version ends `reinstall`, and the Flash page
+  says only that it runs it, since a copy that didn't take reads the same),
   `hooks/` (`clawdmeter hook alert|clear|event` and the settings.json
   installer), `ipc.rs` (single-instance lock, status file, command queues,
   window lock), `onboarding.rs`, `boards.rs` (names, buy links,
@@ -166,7 +186,8 @@ is faked behind `FlashHardware`.
   `compare` render matches it, for side-by-side screenshots).
 - State lives in one dir, `~/.config/clawdmeter/` (Windows:
   `%LOCALAPPDATA%\Clawdmeter\`): `config`, `events.log`, `attention`,
-  `clear-<sid>`, `ble-address`, `daemon.log`, `usage-blocks.json`, app
+  `clear-<sid>`, `ble-address`, `daemon.log`, `usage-blocks.json`,
+  `firmware-update.json` (the window's Bluetooth update request), app
   state and locks.
 - `<state>/device-wifi` (this fork): SSID and password, one per line;
   with it the daemon sends each account's access token and the network on
@@ -179,9 +200,14 @@ is faked behind `FlashHardware`.
   (`Engine::on_device_view`, `pinned`) comes before it until the app's choice
   changes, from the Overview's
   drop-down, `ui/overview.rs` `account_control`, or the tray's "Show on
-  device" submenu; both list `Settings::accounts` and show with two or
-  more; absent or `auto` = the selector's pick, "Most recent".
-  Removing the account on the Accounts page clears it. `Engine::shown_choice` uses it while it's a listed folder with a
+  device" submenu, or a board button set to `next-account`; both menus
+  list `Settings::accounts` and show with two or more; absent or `auto` =
+  the selector's pick, "Most recent". Removing the account on the
+  Accounts page clears it. With two or more accounts every data payload
+  names the shown account as `an` (`payload::account_name`, `~/…` under
+  `Engine::set_home`) and marks the selector's pick `al:1`, so the board
+  shows it ("Auto: …") after a switch and every few verbs, and starts its
+  rate math over on another account's real numbers. `Engine::shown_choice` uses it while it's a listed folder with a
   reading (a dead Codex sign-in drops it) whose last 3 polls didn't all
   miss, else the selector's pick (which
   keeps running underneath, and can be the chosen account itself). A miss
@@ -190,12 +216,13 @@ is faked behind `FlashHardware`.
   stale (once, so the board shows the app's account), and so does a
   reconnect's resend of an account the board last had only as a replay
   (`polled_account`); a switch made by that account's own fresh poll is a
-  poll, as automatic switches always were. The app's rate tracker starts
-  over on another Claude account's numbers (`rate_account`). The board can't
-  tell accounts apart: another Claude account's next real poll reaches its
-  rate ring, so a drop over 5 points reads as a reset there (chime if on, and
-  Clawd's reaction) and a rise as heavy use, as automatic switches always
-  did. Known gap: the shown account's cadence follows every account's
+  poll, as automatic switches always were. A change of `al` alone (the
+  same account picked another way) goes out like a device setting, never
+  while stale (`mode_changed`; the next poll or alert carries it). The app's rate tracker starts
+  over on another Claude account's numbers (`rate_account`), and the board
+  does the same from `an`; firmware without `an` still reads another Claude
+  account's next real poll as a reset (a drop over 5 points) or heavy use,
+  as automatic switches always did there. Known gap: the shown account's cadence follows every account's
   prompts, so a chosen account with a window running is probed as often as
   every 2 min while another account works),
   `poll_interval`, `heartbeat_interval`,
@@ -207,7 +234,11 @@ is faked behind `FlashHardware`.
   it and removed under any other choice), `clock`, `liveliness` (1–5,
   default 3: the Device page's Animation silliness slider, sent as `lv`),
   `attention_anim` (`off`/`10s`/`30s`/`2m`, default `2m`, sent as `aa`
-  seconds), `pace_marker` (default off, sent as `pm`), `screensaver`
+  seconds), `pace_marker` (default off, sent as `pm`), `reset_time`
+  (`countdown`/`time`/`both`, default `countdown`, sent as `rt` 0–2; with
+  `clock` off and `rt` 1 or 2 the time goes as `lt` with the host's `tf`,
+  not `t`, so the title stays "Usage"; a daylight-saving change before a
+  reset goes as `so`/`wo`, the minutes the clock moves), `screensaver`
   (`off`/`2m`/`5m`/`10m`/`30m`, default `10m`, sent as `ss` minutes) and
   `tap_face` (default on, sent as `pk`), both on the Device page,
   `display_sleep` (`off`/`quiet`/`computer`, default off, sent as `ds` 0–2:
@@ -221,7 +252,13 @@ is faked behind `FlashHardware`.
   percentages as the status item's title, `tray::menu_bar_title`), `button_primary`
   (default `space`), `button_secondary` (default `shift-tab`) and
   `button_pwr` (default `brightness`): `none`, `space`, `shift-tab`, `tab`,
-  `enter`, `escape`, `brightness`, a media key (`play-pause`,
+  `enter`, `escape`, `brightness`, `next-account` (code 7: the board sends
+  `{"next":true}` on TX, `DeviceEvent::NextAccount`; the daemon reads the
+  config, saves `Engine::next_device_account` (the next of the drop-down's
+  choices, most recent first, passing over an unreadable account and one
+  the device would show the same, `an` and `al`, or only `an` while stale)
+  through `write_settings`
+  and reloads at once, so it works headless too), a media key (`play-pause`,
   `previous-track`, `next-track`, `volume-down`, `volume-up`, `mute`) or a
   shortcut, modifiers and a key joined by `+` with an optional `hold`
   (`ctrl+shift+m`, `super+alt+k`, `ctrl+space hold`; `tap` marks one
@@ -387,7 +424,9 @@ runs or shows (bar the Accounts page's trial note).
   account's reading, so it leaves the choice, and counts toward "every
   account logged out" (`codex_signed_out`).
 - **Payload**: `Provider::Codex` adds `pv:"codex"`, `rc` and `rx` (each
-  held credit's local expiry date, ≤ 10; both absent when unknown), and
+  held credit's local expiry date, ≤ 10; both absent when unknown; a write
+  over 500 bytes drops the dates past the six the device shows,
+  `payload::RX_DEVICE_MAX`, before the alert text), and
   never `wf` or `fc` (Fable is Claude's; `Payload::from_reading_in`,
   `Engine::next_write`), so no Fable strip on a Codex screen. The
   Overview and tray label the main meter "Codex" and draw it neutral; the
@@ -442,7 +481,7 @@ runs or shows (bar the Accounts page's trial note).
   also queues `settings-changed` on `<state>/app-commands`; the tray (it
   takes the queue every 200 ms) forwards it as `Command::ReloadSettings`, so
   a device setting goes out within about a second. `Engine::next_write` sends
-  a changed `lv`/`aa`/`pm`/`ss`/`pk`/`ds`/`k1`–`k3`/`th`/`fc`, new quiet hours or clock format (`tf`, off
+  a changed `lv`/`aa`/`pm`/`rt`/`ss`/`pk`/`ds`/`k1`–`k3`/`th`/`fc`, new quiet hours or clock format (`tf`, off
   included) at once, unless the numbers are stale (then it waits for the
   next good poll).
   The 5 s re-read stays for hand edits and `--daemon` without a tray.
@@ -486,6 +525,30 @@ runs or shows (bar the Accounts page's trial note).
   every 5 s, not every tick. The demo's `--app-update`
   shows each download state with made-up notes (`linux`, `linux-menu`: the
   Linux menu closed or open); clicking Download there fetches for real.
+- Bluetooth updates on the Flash page: with a connected board whose INFO
+  says it takes updates (`StatusSnapshot::device_ota`) and an image for its
+  env, the Connect step leads with "Update over Bluetooth" ("Update your
+  board", USB second; Page mode only).
+  Its button offers an update or a reinstall (`release_offer`); a board
+  running something newer than the release, or a local build (`dev`), gets
+  no button, only a line pointing to USB (an older release may predate
+  Bluetooth updates).
+  It goes to Firmware with `Via::Bluetooth`; Install writes the app image to
+  `<cache>/firmware-update/` (emptied first: one image at a time), leaves
+  `firmware-update.json` (with an `id`) and
+  sends `firmware-update`; the tray hands it to the daemon. The Flash step
+  follows `StatusSnapshot::firmware_update` for that `id` (Cancel, until the
+  board is checking the image, sends `cancel-firmware-update`) and says so if
+  nothing picks it up within 15 s (`--daemon` reads no commands) or the
+  update vanishes from the status for 45 s. A window opened mid-update
+  follows the running one (`adopt_running_update`). A board with a slot
+  but a newer `otav` (`device_ota_slot`) is told to update the app first.
+  Older firmware (no INFO) gets a line
+  about installing over USB once; a single-slot board, "USB only". The
+  Device page names the board and version from INFO while it's connected
+  (not "last detected") and adds an "Updates over Bluetooth" pill; its
+  Update firmware button opens the Flash page. A failed install shows its
+  reason on the Flash step (USB or Bluetooth).
 - The wizard reuses the flasher (`FlashMode::Setup`: no step header,
   up-to-date boards can skip) and the Hooks page
   (`SettingsView::show(Page::Hooks, embedded)`). First run = no

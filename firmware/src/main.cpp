@@ -25,6 +25,8 @@
 #include "accounts.h"
 #include "cloud.h"
 #include "pwr_taps.h"
+#include "ota.h"
+#include "ota_ui.h"
 
 #include "hal/board_caps.h"
 #include "hal/display_hal.h"
@@ -199,7 +201,10 @@ static void send_screenshot() {
     lv_draw_buf_t draw_buf;
     lv_draw_buf_init(&draw_buf, w, h, LV_COLOR_FORMAT_RGB565, row_bytes, sbuf, buf_size);
 
-    lv_result_t res = lv_snapshot_take_to_draw_buf(lv_screen_active(), LV_COLOR_FORMAT_RGB565, &draw_buf);
+    // The update screen covers everything from the top layer, which a
+    // snapshot of the active screen leaves out.
+    lv_obj_t* shown = ota_ui_visible() ? lv_layer_top() : lv_screen_active();
+    lv_result_t res = lv_snapshot_take_to_draw_buf(shown, LV_COLOR_FORMAT_RGB565, &draw_buf);
     if (res != LV_RESULT_OK) {
         heap_caps_free(sbuf);
         Serial.println("SCREENSHOT_ERR");
@@ -282,6 +287,11 @@ static void check_serial_cmd() {
                 if (cmd_buf[11] == ' ') pace_marker_set(atoi(cmd_buf + 12) != 0);
                 Serial.printf("{\"pace_marker\":%s}\n", pace_marker_get() ? "true" : "false");
             }
+            else if (strcmp(cmd_buf, "reset_time") == 0 || strncmp(cmd_buf, "reset_time ", 11) == 0) {
+                // QA: `reset_time [0-2]` (reset_time.h; until the app sends its own).
+                if (cmd_buf[10] == ' ') reset_time_set(reset_time_mode_clamp(atoi(cmd_buf + 11)));
+                Serial.printf("{\"reset_time\":%d}\n", (int)reset_time_get());
+            }
             else if (strcmp(cmd_buf, "screensaver") == 0 || strncmp(cmd_buf, "screensaver ", 12) == 0) {
                 // QA: `screensaver [minutes]` (0 = never; until the app sends its own).
                 if (cmd_buf[11] == ' ') screensaver_set(atoi(cmd_buf + 12));
@@ -314,6 +324,23 @@ static void check_serial_cmd() {
                 for (int i = 0; i < TH_COUNT; i++) p[i] = theme_hex((ThemeColor)i);
                 theme_format_hex(p, hex);
                 Serial.printf("{\"theme\":\"%s\"}\n", hex);
+            }
+            else if (strncmp(cmd_buf, "ota_ui ", 7) == 0) {
+                // QA: `ota_ui <0-100>` shows the firmware-update screen at that
+                // percentage, `ota_ui off` hides it (only while no update runs).
+                const bool off = strcmp(cmd_buf + 7, "off") == 0;
+                const bool ask = strcmp(cmd_buf + 7, "confirm") == 0;
+                if (!ota_active()) {
+                    if (off) ota_ui_hide();
+                    else if (ask) ota_ui_show(OTA_UI_CONFIRM, 24);
+                    else ota_ui_show(OTA_UI_RECEIVING, atoi(cmd_buf + 7));
+                }
+                Serial.printf("{\"ota_ui\":%s}\n", ota_ui_visible() ? "true" : "false");
+            }
+            else if (strcmp(cmd_buf, "ota_allow") == 0) {
+                // QA: allow a firmware update waiting on the board, as a tap
+                // or a button press does (USB access can flash it anyway).
+                Serial.printf("{\"ota_allow\":%s}\n", ota_allow() ? "true" : "false");
             }
             else if (strncmp(cmd_buf, "clawd ", 6) == 0) {
                 const bool ok = director_debug(cmd_buf + 6);
@@ -378,6 +405,7 @@ void setup() {
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, my_touch_cb);
 
+    ota_init();         // before ble_init: the INFO characteristic reports the update slot
     ble_init();
     input_hal_init();
 
@@ -413,6 +441,15 @@ static pair_state_t pair_state        = PAIR_IDLE;
 static uint32_t     pair_long_seen_ms = 0;
 
 static void pair_tick(void) {
+    // The update screen takes the button: clearing the bonds under it would
+    // end the update. Drain the edges so a hold doesn't arm once it's gone.
+    if (ota_ui_visible()) {
+        if (pair_state != PAIR_IDLE) Serial.println("Pair: cancelled, a firmware update is on screen");
+        pair_state = PAIR_IDLE;
+        (void)power_hal_pwr_long_pressed();
+        (void)power_hal_pwr_released();
+        return;
+    }
     if (pair_state == PAIR_IDLE && power_hal_pwr_long_pressed()) {
         pair_state = PAIR_PENDING;
         pair_long_seen_ms = millis();
@@ -450,7 +487,8 @@ static void touch_pair_tick(void) {
     if (board_caps().has_pwr_button) return;
     // Taps on the hint don't make Clawd peek (the face would cover it).
     director_set_pairing_touch(ui_pair_hint_visible());
-    const bool enabled = ui_pair_hint_visible() && director_room() == ROOM_METERS && !idle_is_asleep();
+    const bool enabled = ui_pair_hint_visible() && director_room() == ROOM_METERS && !idle_is_asleep() &&
+                         !ota_ui_visible();   // the update screen covers the hint
     switch (pair_hold_step(&touch_hold, enabled, touch_down, millis())) {
     case PAIR_HOLD_HOLDING:
         Serial.println("Pair: touch hold, keep holding to clear the pairing");
@@ -516,6 +554,10 @@ static void button_run_press(ButtonSlot slot, ButtonRun* r, int32_t action, bool
     case BTN_KIND_ACCOUNT:
         if (!switch_account()) button_run_press(slot, r, button_action_account_fallback(slot), can_hold);
         break;
+    case BTN_KIND_NEXT_ACCOUNT:
+        // The app picks the account and sends its numbers (and name, `an`).
+        ble_send_next_account();
+        break;
     default:
         break;
     }
@@ -556,6 +598,8 @@ static void show_payload(UsageData parsed) {
     // Fast + slow clock bookkeeping: rate sample (replays skipped),
     // hook activity lift, event dedupe. See signals.h.
     const SignalsUpdate sig = signals_ingest(&usage);
+    // Upstream names the account on the status line here (ui_set_account);
+    // this fork doesn't: the first meter's pill already shows its label.
     const bool session_reset = sig.session_reset;
     const int g_before = sig.group_before;
     const int g_after  = sig.group_after;
@@ -581,6 +625,7 @@ static void show_payload(UsageData parsed) {
         sound_hal_chime();
     }
     if (usage.pace_marker >= 0) pace_marker_set(usage.pace_marker != 0);
+    if (usage.reset_time >= 0)  reset_time_set((ResetTimeMode)usage.reset_time);
     if (usage.screensaver >= 0) screensaver_set(usage.screensaver);
     if (usage.tap_face >= 0)    tap_face_set(usage.tap_face != 0);
     if (usage.btn_primary >= 0)   button_action_set(BTN_SLOT_PRIMARY, usage.btn_primary);
@@ -589,6 +634,7 @@ static void show_payload(UsageData parsed) {
     if (usage.has_theme) theme_set(usage.theme);
     if (usage.has_fable_color) fable_color_set(usage.fable_color);
     ui_update(&usage);
+    ota_on_payload();   // a freshly updated image can be kept (ota.h)
     // A prompt (or you're back after a gap): you're at the computer,
     // so a dimmed or dark panel wakes before Clawd notices you. A
     // Stop or tool activity doesn't: Claude working alone isn't you.
@@ -611,9 +657,11 @@ static void show_payload(UsageData parsed) {
 
 void loop() {
     idle_tick();
+    ota_ui_tick();   // before drawing: back over anything raised since (the screensaver face)
     lv_timer_handler();
     ui_tick_anim();
     ble_tick();
+    ota_tick();
     power_hal_tick();
     imu_hal_tick();
     sound_hal_tick();
@@ -648,6 +696,10 @@ void loop() {
         if (primary_now != primary_was) {
             if (primary_now) {
                 if (idle_consume_wake_press()) primary_wake_swallowed = true;
+                // A firmware update's question takes the press; the rest of
+                // the update screen swallows it (no key, no alert dismissed
+                // behind it).
+                else if (ota_button_press() || ota_ui_visible()) primary_wake_swallowed = true;
                 // No touchscreen: BOOT dismisses an active alert first and is
                 // not a push-to-talk press then.
                 else if (director_button(true)) primary_wake_swallowed = true;
@@ -669,6 +721,7 @@ void loop() {
             if (secondary_now != secondary_was) {
                 if (secondary_now) {
                     if (idle_consume_wake_press()) secondary_wake_swallowed = true;
+                    else if (ota_button_press() || ota_ui_visible()) secondary_wake_swallowed = true;
                     else {
                         button_run_press(BTN_SLOT_SECONDARY, &secondary_run, button_action_get(BTN_SLOT_SECONDARY), true);
                         director_button(false);
@@ -689,7 +742,7 @@ void loop() {
         {
             static PwrTaps pwr_taps = {};
             PwrTap tap = PWR_TAP_NONE;
-            if (power_hal_pwr_pressed() && !idle_consume_wake_press()) {
+            if (power_hal_pwr_pressed() && !idle_consume_wake_press() && !ota_button_press() && !ota_ui_visible()) {
                 tap = power_hal_can_shutdown() ? pwr_taps_press(&pwr_taps, millis()) : PWR_TAP_SINGLE;
             }
             if (tap == PWR_TAP_NONE) tap = pwr_taps_tick(&pwr_taps, millis());
@@ -786,5 +839,5 @@ void loop() {
         }
     }
 
-    delay(5);
+    delay(board_loop_ms(board_caps()));
 }

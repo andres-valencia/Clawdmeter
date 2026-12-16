@@ -1,6 +1,7 @@
 #pragma once
 #include "data.h"
 #include "ble.h"
+#include "reset_time.h"
 
 // The meters room: clock, the two usage cards, the status line, battery and
 // the corner Clawd's seat. Rooms, transitions and attention sequencing belong
@@ -14,6 +15,7 @@ void ui_update(const UsageData* data);
 void ui_show_account(const UsageData* data);
 // Pace marker on the Pro/Max usage bars (`pm`, pace.h); redraws the last data.
 void ui_set_pace_marker(bool on);
+void ui_set_reset_time(ResetTimeMode mode);   // countdown, time or both on the reset lines
 void ui_apply_theme(void);          // repaint everything in the live palette (theme_palette.h)
 void ui_tick_anim(void);
 void ui_update_ble_status(ble_state_t state, const char* name, const char* mac);
@@ -44,3 +46,9 @@ void ui_set_pair_hint(PairHint hint);
 // Attention message on the status line (scrolls when long); NULL clears it
 // and the whimsical status line resumes.
 void ui_set_alert_text(const char* message);
+
+// The account on the device (`an`, "" for none) and whether it's the latest
+// active one (`al`), from every payload. `announce` (a switch) names it on
+// the status line for a few seconds, below an alert and the waiting/stale
+// states; it also shows there every few verbs as a reminder.
+void ui_set_account(const char* name, bool auto_mode, bool announce);

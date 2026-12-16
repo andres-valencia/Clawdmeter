@@ -30,7 +30,12 @@ what you want (see "A tap on the meters" below).
 fades back in before he notices you; an alert already did. A Stop or tool
 activity does not wake the panel: Claude working alone isn't you. Taps come straight
 from LVGL: an indev `LV_EVENT_PRESSED` callback, so the reaction starts on the
-next frame, not on release.
+next frame, not on release. While the firmware-update screen is up
+(`ota_ui_visible()`, over everything on `lv_layer_top`) the callback ignores
+taps: they belong to that screen's question, so none brings the face up or
+ends an alert, and whatever he was doing carries on out of sight. The screen
+moves back in front of the face if a screensaver beat raises it
+(`ota_ui_tick`).
 
 ## Rooms
 
@@ -72,7 +77,14 @@ Continuity rules, as the code enforces them:
 - The normal status line rotates Claude Code's whimsical thinking verbs as
   the all-is-well indicator. This is the owner's chosen behavior, not an
   activity report. Keep the spinner and ellipsis. Disconnected is "Waiting";
-  minimal mode uses fixed status text instead of rotating verbs.
+  minimal mode uses fixed status text instead of rotating verbs. With two or
+  more accounts (`an`), for 3 s after the app puts another account on the
+  device or picks it another way (`al`), and in place of every third verb
+  the line shows (verbs hidden by stale, "Connected" or a name don't count),
+  the line names it instead ("<glyph> ~/.codex", "<glyph> Auto: ~/.codex"
+  for the most recent one, no ellipsis; a long name keeps its end), below
+  an alert and the waiting and stale states; minimal mode doesn't. The
+  rules are pure, in `account_line.cpp` (`test_account_line`).
 - Stale data keeps the one-Clawd rule. When the link is up but no fresh usage
   has landed for `DATA_FRESH_MS` (90 s), or the daemon sent `{"ok":false}`,
   the meters stay where they are at 40 % opacity (LVGL `opa`, which scales the
@@ -139,8 +151,9 @@ Small reactions on the meters, from `home` or `corner`:
 - **Fresh window**: `session_reset` from signals (real samples only, so never
   on a replay). For a `week` account (no 5-hour limit) the main meter is
   the week, so this is the weekly reset. A change in what the meter
-  measures (session, week or spend: `usage_meter_kind`) restarts the slow
-  clock and is never a reset or a rise. He jumps happy twice, in the same
+  measures (session, week or spend: `usage_meter_kind`), or a real sample
+  from another account than the last one (`an`, the app switched accounts),
+  restarts the slow clock and is never a reset or a rise. He jumps happy twice, in the same
   loop iteration as the chime.
   If he's out on a trip he hurries back for it; if he's in another room it
   waits up to 5 min for him to sit down. It outranks the wave.

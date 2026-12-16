@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include "payload.h"
 #include "fable.h"
+#include "reset_time.h"
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -159,6 +160,39 @@ static void test_screensaver(void) {
     TEST_ASSERT_EQUAL_INT(1, d.tap_face);
 }
 
+static void test_reset_time(void) {
+    UsageData d;
+    TEST_ASSERT_TRUE(payload_parse("{\"s\":5}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(-1, d.reset_time);       // absent: keep the saved setting
+    TEST_ASSERT_TRUE(payload_parse("{\"rt\":0}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(RESET_TIME_COUNTDOWN, d.reset_time);
+    TEST_ASSERT_TRUE(payload_parse("{\"rt\":1}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(RESET_TIME_TIME, d.reset_time);
+    TEST_ASSERT_TRUE(payload_parse("{\"rt\":2}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(RESET_TIME_BOTH, d.reset_time);
+    TEST_ASSERT_TRUE(payload_parse("{\"rt\":7}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(RESET_TIME_COUNTDOWN, d.reset_time);   // a mode this firmware doesn't know
+}
+
+// `lt`: the time for the reset lines alone, while the title clock is off;
+// `so`/`wo`: a daylight-saving change before each reset.
+static void test_reset_time_keys(void) {
+    UsageData d;
+    TEST_ASSERT_TRUE(payload_parse("{\"s\":5}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT32(0, d.reset_epoch);
+    TEST_ASSERT_EQUAL_INT(0, d.session_shift);
+    TEST_ASSERT_EQUAL_INT(0, d.weekly_shift);
+    TEST_ASSERT_TRUE(payload_parse("{\"lt\":1797062640,\"tf\":12,\"so\":60,\"wo\":-60}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT32(1797062640L, d.reset_epoch);
+    TEST_ASSERT_EQUAL_INT32(0, d.clock_epoch);     // the title clock stays off
+    TEST_ASSERT_EQUAL_INT(12, d.clock_fmt);
+    TEST_ASSERT_EQUAL_INT(60, d.session_shift);
+    TEST_ASSERT_EQUAL_INT(-60, d.weekly_shift);
+    // No 5-hour limit: the week is the first card, its shift too.
+    TEST_ASSERT_TRUE(payload_parse("{\"acct\":\"week\",\"sr\":-1,\"wr\":600,\"wo\":-60}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(-60, d.session_shift);
+}
+
 static void test_display_sleep(void) {
     UsageData d;
     TEST_ASSERT_TRUE(payload_parse("{\"s\":5}", &d, nullptr));
@@ -303,6 +337,29 @@ static void test_fable_weekly(void) {
     TEST_ASSERT_EQUAL_INT(39, fable_overlay_w(70, 40, 111, fable_fill_w(111, 40)));
 }
 
+// `an`, the shown account's name: printable ASCII, at most 24, "" when absent.
+static void test_account_name(void) {
+    UsageData d;
+    TEST_ASSERT_TRUE(payload_parse("{\"ok\":true}", &d, nullptr));
+    TEST_ASSERT_EQUAL_STRING("", d.account);                 // an older app
+    TEST_ASSERT_TRUE(payload_parse("{\"an\":\"~/.codex\",\"ok\":true}", &d, nullptr));
+    TEST_ASSERT_EQUAL_STRING("~/.codex", d.account);
+    TEST_ASSERT_TRUE(payload_parse("{\"an\":\"~/.claude-work-account-with-a-long-name\"}", &d, nullptr));
+    TEST_ASSERT_EQUAL_size_t(sizeof(d.account) - 1, strlen(d.account));
+    TEST_ASSERT_EQUAL_STRING("~/.claude-work-account-w", d.account);
+    TEST_ASSERT_TRUE(payload_parse("{\"an\":\"~/caf\u00e9\\tx\"}", &d, nullptr));
+    TEST_ASSERT_EQUAL_STRING("~/caf???x", d.account);        // UTF-8 bytes and a tab
+    TEST_ASSERT_TRUE(payload_parse("{\"an\":7}", &d, nullptr));
+    TEST_ASSERT_EQUAL_STRING("", d.account);                 // not a string
+    // `al`: the most recent account, only with a name.
+    TEST_ASSERT_TRUE(payload_parse("{\"an\":\"~/.codex\",\"al\":1}", &d, nullptr));
+    TEST_ASSERT_TRUE(d.account_auto);
+    TEST_ASSERT_TRUE(payload_parse("{\"an\":\"~/.codex\"}", &d, nullptr));
+    TEST_ASSERT_FALSE(d.account_auto);                       // chosen
+    TEST_ASSERT_TRUE(payload_parse("{\"al\":1}", &d, nullptr));
+    TEST_ASSERT_FALSE(d.account_auto);                       // no name: nothing to show
+}
+
 static void test_long_strings_truncate(void) {
     UsageData d;
     TEST_ASSERT_TRUE(payload_parse("{\"st\":\"abcdefghijklmnopqrstuvwxyz\"}", &d, nullptr));
@@ -321,7 +378,7 @@ static void test_accounts(void) {
     TEST_ASSERT_EQUAL_INT(-1, usage_account(&d));
 
     TEST_ASSERT_TRUE(payload_parse(
-        "{\"s\":10,\"ok\":true,\"ai\":1,\"an\":2,\"al\":\"A name far too long\","
+        "{\"s\":10,\"ok\":true,\"ai\":1,\"ac\":2,\"at\":\"A name far too long\","
         "\"o\":[{\"i\":0,\"l\":\"Home\",\"s\":55,\"sr\":40,\"w\":70,\"wr\":900,\"acct\":\"pro\"}]}", &d, nullptr));
     TEST_ASSERT_EQUAL_INT(1, d.acct_idx);
     TEST_ASSERT_EQUAL_INT(2, d.acct_count);
@@ -341,7 +398,7 @@ static void test_accounts(void) {
     // Entries without an index are skipped; at most ACCT_OTHERS_MAX are kept,
     // with the usual defaults for what an entry leaves out.
     TEST_ASSERT_TRUE(payload_parse(
-        "{\"ok\":true,\"ai\":0,\"an\":6,\"o\":[{\"l\":\"x\"},{\"i\":1},{\"i\":2},{\"i\":3},{\"i\":4}]}", &d, nullptr));
+        "{\"ok\":true,\"ai\":0,\"ac\":6,\"o\":[{\"l\":\"x\"},{\"i\":1},{\"i\":2},{\"i\":3},{\"i\":4}]}", &d, nullptr));
     TEST_ASSERT_EQUAL_INT(ACCT_OTHERS_MAX, d.other_count);
     TEST_ASSERT_EQUAL_INT(1, d.others[0].idx);
     TEST_ASSERT_EQUAL_INT(3, d.others[ACCT_OTHERS_MAX - 1].idx);
@@ -349,7 +406,7 @@ static void test_accounts(void) {
     TEST_ASSERT_EQUAL_STRING("", d.others[0].label);
 
     // `o` of another type is ignored.
-    TEST_ASSERT_TRUE(payload_parse("{\"ok\":true,\"ai\":0,\"an\":2,\"o\":5}", &d, nullptr));
+    TEST_ASSERT_TRUE(payload_parse("{\"ok\":true,\"ai\":0,\"ac\":2,\"o\":5}", &d, nullptr));
     TEST_ASSERT_EQUAL_INT(0, d.other_count);
     // An index with a single account configured isn't "several accounts".
     TEST_ASSERT_TRUE(payload_parse("{\"ok\":true,\"ai\":0,\"an\":1}", &d, nullptr));
@@ -412,11 +469,14 @@ int main(void) {
     RUN_TEST(test_attention_animation);
     RUN_TEST(test_pace_marker);
     RUN_TEST(test_screensaver);
+    RUN_TEST(test_reset_time);
+    RUN_TEST(test_reset_time_keys);
     RUN_TEST(test_display_sleep);
     RUN_TEST(test_button_actions);
     RUN_TEST(test_theme);
     RUN_TEST(test_fable_weekly);
     RUN_TEST(test_long_strings_truncate);
     RUN_TEST(test_accounts);
+    RUN_TEST(test_account_name);
     return UNITY_END();
 }

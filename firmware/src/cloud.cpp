@@ -471,6 +471,7 @@ bool cloud_take_update(UsageData* out, int prefer) {
     d.liveliness = -1;
     d.attn_anim_s = -1;
     d.pace_marker = -1;
+    d.reset_time = -1;
     d.screensaver = -1;
     d.tap_face = -1;
     d.display_sleep = -1;

@@ -6,11 +6,13 @@
 //! [`DaemonHandle`]: commands in, a [`Status`] snapshot out.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use clawdmeter_ble::{
-    should_wake, AddressCache, Bluetooth, DeviceEvent, DeviceEvents, DeviceLink, LinkError, LinkOptions, Reconnect,
-    Sighting, MAX_WRITE,
+    should_wake, AddressCache, Bluetooth, DeviceEvent, DeviceEvents, DeviceInfo, DeviceLink, LinkError, LinkOptions,
+    Reconnect, Sighting, UpdateError, UpdateProgress, MAX_WRITE,
 };
 use clawdmeter_core::attention::AttentionInbox;
 use clawdmeter_core::backoff;
@@ -23,6 +25,7 @@ use clawdmeter_core::platform::AppearanceWatch;
 use clawdmeter_core::probe;
 use clawdmeter_core::usage;
 use clawdmeter_core::{unix_now, Engine, EngineStatus, HostClock, Paths, Settings, WriteKind};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -34,6 +37,27 @@ const SETTINGS_EVERY: i64 = 5;
 const LINK_CHECK_EVERY: i64 = 5;
 /// How often the device's tokens and WiFi network are checked for changes (s).
 const AUTH_CHECK_EVERY: i64 = 15;
+/// How long a board that restarted into new firmware has to come back (s).
+const UPDATE_RECONNECT_SECS: i64 = 120;
+/// Until this long after DONE, a link to the old version may still be the
+/// old firmware in the second before its restart (s).
+const UPDATE_SETTLE_SECS: i64 = 20;
+/// The new version counts as running once the board acked a payload and the
+/// link stayed up this long after. The ack, not the write: the board keeps
+/// the image only once a payload parses, and acks it after that, while a
+/// write can succeed and still be dropped (sent before the link encrypted)
+/// or fail to parse. Longer than the 6 s supervision timeout plus a link
+/// check, so a board that crashes right after drops the link first (s).
+const UPDATE_ACK_SETTLE_SECS: i64 = 20;
+/// Or once a link to it has stayed up this long with nothing to write: with
+/// no payload the board keeps the image a minute after the owner's encrypted
+/// link comes up (`CONFIRM_AFTER_MS` in `ota.cpp`; the board starts the
+/// encryption as it connects), so this is that minute plus a margin for the
+/// encryption, the loop and this check's own second (s). Any shorter and a
+/// reset just after "done" could still take the board back.
+const UPDATE_LINK_SETTLE_SECS: i64 = 75;
+/// How long a finished or failed update stays in the status (s).
+const UPDATE_SHOWN_SECS: i64 = 600;
 /// While the device stays missing, say so in the log this often (s); the
 /// retries in between are quiet.
 const NOT_FOUND_LOG_EVERY: i64 = 300;
@@ -50,8 +74,190 @@ pub enum Command {
     /// Re-read the config now (the window saved it), not at the next
     /// periodic re-read.
     ReloadSettings,
+    /// Send a firmware image to the connected board over Bluetooth.
+    UpdateFirmware(FirmwareRequest),
+    /// Stop the update in progress.
+    CancelFirmwareUpdate,
     /// Stop the daemon thread.
     Shutdown,
+}
+
+/// A firmware image the window has fetched and checked, to send over
+/// Bluetooth (`<state>/firmware-update.json`, see `ipc::firmware_request_file`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirmwareRequest {
+    /// The application image (not the merged one).
+    pub image: PathBuf,
+    /// The board it was built for.
+    pub env: String,
+    /// Its release version.
+    pub version: String,
+    /// SHA-256 of `image`, hex: the file must still be what was checked.
+    pub sha256: String,
+    /// Tells this request's progress apart from an earlier one's in the
+    /// status (the window picks it; unix milliseconds).
+    #[serde(default)]
+    pub id: u64,
+}
+
+/// A firmware update over Bluetooth, as far as it has got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirmwareUpdate {
+    /// Asking the board to start.
+    Starting {
+        /// The version being installed.
+        version: String,
+    },
+    /// The board asks on its screen; waiting for someone to allow it there.
+    Confirming {
+        /// The version being installed.
+        version: String,
+    },
+    /// Writing: `done` of `total` bytes are in the board's flash.
+    Sending {
+        /// The version being installed.
+        version: String,
+        /// Bytes written.
+        done: u32,
+        /// Image size.
+        total: u32,
+    },
+    /// Every byte is in; the board checks the image.
+    Verifying {
+        /// The version being installed.
+        version: String,
+    },
+    /// The board accepted it and restarts; waiting for it to reconnect
+    /// with the new version.
+    Restarting {
+        /// The version being installed.
+        version: String,
+        /// Unix seconds it started restarting.
+        since: i64,
+        /// The board already ran `version` (see `Done`).
+        reinstall: bool,
+    },
+    /// The board came back running `version`.
+    Done {
+        /// The version installed.
+        version: String,
+        /// Unix seconds.
+        at: i64,
+        /// The board ran `version` before the update too, so the version
+        /// can't tell the new copy from a return to the old one: the result
+        /// is only that it runs `version`.
+        reinstall: bool,
+    },
+    /// It stopped.
+    Failed {
+        /// The version that was being installed.
+        version: String,
+        /// What to tell the user.
+        error: String,
+        /// Unix seconds.
+        at: i64,
+    },
+}
+
+impl FirmwareUpdate {
+    /// Still going (no new update may start).
+    pub fn running(&self) -> bool {
+        !matches!(self, FirmwareUpdate::Done { .. } | FirmwareUpdate::Failed { .. })
+    }
+}
+
+/// Versions match, with or without a leading `v`.
+fn same_version(a: &str, b: &str) -> bool {
+    a.trim_start_matches(['v', 'V']) == b.trim_start_matches(['v', 'V'])
+}
+
+/// Where an update waiting for the board's restart stands, `now`: still
+/// waiting (`None`), done, or failed. `info` is the connected board's INFO
+/// (`None` while disconnected or when the read failed), `linked_at` when that
+/// link came up, `acked_at` when the board first acked a payload over it.
+/// `reinstall`: the board ran `version` before the update.
+fn restart_check(
+    version: &str,
+    reinstall: bool,
+    since: i64,
+    now: i64,
+    info: Option<&DeviceInfo>,
+    linked_at: Option<i64>,
+    acked_at: Option<i64>,
+) -> Option<FirmwareUpdate> {
+    let failed = |error: String| Some(FirmwareUpdate::Failed { version: version.to_owned(), error, at: now });
+    match info {
+        Some(i) if same_version(&i.ver, version) => {
+            let settled = acked_at.is_some_and(|a| now - a >= UPDATE_ACK_SETTLE_SECS)
+                || linked_at.is_some_and(|l| now - l >= UPDATE_LINK_SETTLE_SECS);
+            settled.then(|| FirmwareUpdate::Done { version: version.to_owned(), at: now, reinstall })
+        }
+        Some(i) if now - since >= UPDATE_SETTLE_SECS => {
+            // It went back, or the update never reached its restart: either
+            // way the old firmware runs.
+            failed(format!("The update didn't take: the board still runs {}.", i.ver))
+        }
+        Some(_) => None,
+        None if now - since > UPDATE_RECONNECT_SECS => failed(if linked_at.is_some() {
+            "The board reconnected but didn't say which firmware it runs. Check the Device page.".into()
+        } else {
+            "The board hasn't reconnected since it restarted. If it stays dark or disconnected, turn it off and \
+             on: it goes back to the firmware it had."
+                .into()
+        }),
+        None => None,
+    }
+}
+
+/// An update task the daemon is running.
+struct UpdateRun {
+    task: JoinHandle<Result<(), UpdateError>>,
+    progress: Arc<Mutex<UpdateProgress>>,
+    cancel: Arc<AtomicBool>,
+    version: String,
+    /// The board already runs `version`.
+    reinstall: bool,
+}
+
+/// Check a request against the link and start sending it.
+fn start_update(link: Option<&DeviceLink>, req: &FirmwareRequest) -> Result<UpdateRun, String> {
+    let link = link.ok_or("The board isn't connected over Bluetooth.")?;
+    let updater = link.updater().ok_or(match link.info() {
+        Some(i) if i.ota_slot > 0 => {
+            "The board's firmware uses a newer update protocol. Update Clawdmeter on this \
+                                      computer first, or install over USB."
+        }
+        _ => "This board's firmware can't be updated over Bluetooth.",
+    })?;
+    let reinstall = same_version(&updater.info().ver, &req.version);
+    if updater.info().env != req.env {
+        return Err(format!("This firmware is for {}, but the connected board is {}.", req.env, updater.info().env));
+    }
+    let image = std::fs::read(&req.image).map_err(|e| {
+        format!("Couldn't read the firmware ({}). {}", req.image.display(), crate::errors::io_message(&e))
+    })?;
+    if !clawdmeter_flash::release::sha256_hex(&image).eq_ignore_ascii_case(&req.sha256) {
+        return Err("The firmware file changed after it was checked. Try again.".into());
+    }
+    let progress = Arc::new(Mutex::new(UpdateProgress::Starting));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (p, c, env) = (progress.clone(), cancel.clone(), req.env.clone());
+    log::info!("firmware update: sending {} ({} bytes) to the board", req.version, image.len());
+    let task = tokio::spawn(async move {
+        updater
+            .run(
+                &image,
+                &env,
+                |u| {
+                    if let Ok(mut g) = p.lock() {
+                        *g = u;
+                    }
+                },
+                &c,
+            )
+            .await
+    });
+    Ok(UpdateRun { task, progress, cancel, version: req.version.clone(), reinstall })
 }
 
 /// The BLE side, for the tray's status dot.
@@ -86,6 +292,13 @@ pub struct Status {
     pub last_write_at: Option<i64>,
     /// `claude` CLI path in use (None = not found).
     pub claude: Option<PathBuf>,
+    /// What the connected board's INFO characteristic says (firmware
+    /// before Bluetooth updates has none).
+    pub device: Option<DeviceInfo>,
+    /// A firmware update over Bluetooth, running or just finished.
+    pub firmware_update: Option<FirmwareUpdate>,
+    /// The [`FirmwareRequest::id`] it belongs to.
+    pub firmware_update_id: u64,
 }
 
 /// Handle held by the UI.
@@ -144,6 +357,29 @@ fn note_missing_folders(paths: &Paths, engine: &mut Engine) {
     engine.set_missing_folders(missing);
 }
 
+/// The board's "Next account" button: save the next choice
+/// ([`Engine::next_device_account`]: the most recent account, then each
+/// account, round again, passing over one that wouldn't change what the
+/// device shows), then take it at once so its numbers go out now. The file is read first, so a choice made a moment ago
+/// in the window or the tray is the one stepped from. This works headless
+/// too; with a tray, `write_settings` also tells it, and the Overview reads
+/// the file twice a second.
+fn next_device_account(paths: &Paths, engine: &mut Engine, claude: &mut Option<PathBuf>, now: i64) {
+    reload_settings(paths, engine, claude);
+    let Some(next) = engine.next_device_account(now) else {
+        log::info!("next account asked for by the device, with no other account to show");
+        return;
+    };
+    let shown = next.as_ref().map_or_else(|| "the most recent account".to_owned(), |d| d.display().to_string());
+    match crate::ui::settings::write_settings(paths, move |s, _| s.device_account = next) {
+        Ok(()) => {
+            log::info!("next account asked for by the device: {shown}");
+            reload_settings(paths, engine, claude);
+        }
+        Err(e) => log::warn!("couldn't save the account the device asked for: {e}"),
+    }
+}
+
 type PollResults = Vec<(PathBuf, probe::Polled)>;
 /// A Codex poll's results, and the reset-credit cache it carried.
 type CodexResults = (PollResults, CodexCache);
@@ -188,6 +424,7 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
         );
     }
     let mut engine = Engine::new(settings);
+    engine.set_home(paths.home.clone());
     // Blocks the usage endpoint set survive restarts (a call during one
     // lengthens it).
     engine.restore_blocks(&backoff::load_blocks(&paths.usage_blocks_file()), unix_now());
@@ -240,6 +477,13 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
     // Which accounts' Claude Code is signed out (this fork), for the device
     // and the tray's warning.
     let mut last_signin_check = 0;
+    let mut device: Option<DeviceInfo> = None;
+    let mut update: Option<UpdateRun> = None;
+    let mut firmware_update: Option<FirmwareUpdate> = None;
+    let mut firmware_update_id = 0;
+    // When the current link came up, and the board's first ack over it.
+    let mut linked_at: Option<i64> = None;
+    let mut acked_at: Option<i64> = None;
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -261,6 +505,7 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
                         }
                     }
                     device_events = None;
+                    device = None;
                     link_state = LinkState::Searching;
                     reconnect.retry_in(now, 0);
                 }
@@ -268,6 +513,32 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
                     // This tick's write check sees the new settings.
                     last_settings = now;
                     reload_settings(&paths, &mut engine, &mut claude);
+                }
+                Ok(Command::UpdateFirmware(req)) => {
+                    // A new request may replace one waiting on the restart
+                    // (the user retried), not one still sending.
+                    if update.is_some() {
+                        log::warn!("firmware update: one is already sending; ignoring {}", req.version);
+                        continue;
+                    }
+                    firmware_update_id = req.id;
+                    firmware_update = Some(match start_update(link.as_ref(), &req) {
+                        Ok(run) => {
+                            let version = run.version.clone();
+                            update = Some(run);
+                            FirmwareUpdate::Starting { version }
+                        }
+                        Err(error) => {
+                            log::warn!("firmware update: {error}");
+                            FirmwareUpdate::Failed { version: req.version, error, at: now }
+                        }
+                    });
+                }
+                Ok(Command::CancelFirmwareUpdate) => {
+                    if let Some(u) = &update {
+                        log::info!("firmware update: cancelling");
+                        u.cancel.store(true, Ordering::Relaxed);
+                    }
                 }
                 Ok(Command::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
                     if let Some(l) = link.take() {
@@ -325,6 +596,12 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
                     DeviceEvent::View(i) => {
                         log::info!("account {i} chosen on the device");
                         engine.on_device_view(usize::from(i));
+                    }
+                    DeviceEvent::NextAccount => next_device_account(&paths, &mut engine, &mut claude, now),
+                    // A payload parsed on the board: what a restart into new
+                    // firmware waits for (`restart_check`).
+                    DeviceEvent::Ack => {
+                        acked_at.get_or_insert(now);
                     }
                 }
             }
@@ -396,6 +673,22 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
             match connecting.take().expect("checked").await {
                 Ok(Ok((l, rx))) => {
                     log::info!("connected to {} ({})", l.name().unwrap_or("device"), l.key());
+                    device = l.info().cloned();
+                    if let Some(i) = &device {
+                        log::info!(
+                            "board: {} {}{}",
+                            i.env,
+                            i.ver,
+                            if i.can_update() { ", updates over Bluetooth" } else { "" }
+                        );
+                        // What the update nudge compares the release with.
+                        let rec = crate::ipc::FirmwareRecord { env: i.env.clone(), ver: i.ver.clone() };
+                        if let Err(e) = crate::ipc::save_firmware_record(&paths, &rec) {
+                            log::warn!("couldn't save the board's firmware version: {e}");
+                        }
+                    }
+                    linked_at = Some(now);
+                    acked_at = None;
                     link_state = LinkState::Connected { key: l.key().to_owned(), name: l.name().map(str::to_owned) };
                     link = Some(l);
                     device_events = Some(rx);
@@ -457,14 +750,73 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
                     log::info!("device disconnected, reconnecting...");
                     drop_link(&mut link).await;
                     device_events = None;
+                    device = None;
                     link_state = LinkState::Searching;
                     reconnect.retry_in(now, 2);
                 }
             }
         }
 
+        // ---- firmware update ----
+        if let Some(u) = &update {
+            if u.task.is_finished() {
+                let u = update.take().expect("checked");
+                let (version, reinstall) = (u.version.clone(), u.reinstall);
+                let result = u.task.await.unwrap_or_else(|e| Err(UpdateError::Link(e.to_string())));
+                firmware_update = Some(match result {
+                    // The board restarts into it (and drops the link): wait
+                    // for it to come back and say which version it runs.
+                    Ok(()) | Err(UpdateError::LostAfterEnd) => {
+                        log::info!("firmware update: {version} sent; the board restarts into it");
+                        if let Some(l) = link.take() {
+                            l.close().await;
+                        }
+                        device_events = None;
+                        device = None;
+                        link_state = LinkState::Searching;
+                        reconnect.retry_in(now, 3);
+                        FirmwareUpdate::Restarting { version, since: now, reinstall }
+                    }
+                    Err(e) => {
+                        log::warn!("firmware update: {e}");
+                        FirmwareUpdate::Failed { version, error: e.to_string(), at: now }
+                    }
+                });
+            } else {
+                let p = u.progress.lock().map(|g| *g).unwrap_or(UpdateProgress::Starting);
+                let version = u.version.clone();
+                firmware_update = Some(match p {
+                    UpdateProgress::Starting => FirmwareUpdate::Starting { version },
+                    UpdateProgress::Confirming { .. } => FirmwareUpdate::Confirming { version },
+                    UpdateProgress::Sending { done, total } => FirmwareUpdate::Sending { version, done, total },
+                    UpdateProgress::Verifying => FirmwareUpdate::Verifying { version },
+                });
+            }
+        }
+        if link.is_none() {
+            linked_at = None;
+            acked_at = None;
+        }
+        match &firmware_update {
+            Some(FirmwareUpdate::Restarting { version, since, reinstall }) => {
+                if let Some(next) =
+                    restart_check(version, *reinstall, *since, now, device.as_ref(), linked_at, acked_at)
+                {
+                    log::info!("firmware update: {next:?}");
+                    firmware_update = Some(next);
+                }
+            }
+            Some(FirmwareUpdate::Done { at, .. } | FirmwareUpdate::Failed { at, .. })
+                if now - at > UPDATE_SHOWN_SECS =>
+            {
+                firmware_update = None
+            }
+            _ => {}
+        }
+
         // ---- write ----
-        if let Some(l) = &link {
+        // Nothing else goes to the board while an update streams.
+        if let Some(l) = link.as_ref().filter(|_| update.is_none()) {
             if let Some(w) = engine
                 .next_write(now, HostClock { utc_offset_secs: clawdmeter_core::platform::utc_offset_secs(), ..host })
             {
@@ -487,6 +839,7 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
                         if !l.is_connected().await {
                             drop_link(&mut link).await;
                             device_events = None;
+                            device = None;
                             link_state = LinkState::Searching;
                             reconnect.retry_in(now, 2);
                         }
@@ -546,6 +899,9 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
             engine: engine.status(now),
             last_write_at,
             claude: claude.clone(),
+            device: device.clone(),
+            firmware_update: firmware_update.clone(),
+            firmware_update_id,
         });
     }
 }
@@ -572,6 +928,7 @@ pub fn once(paths: &Paths) -> i32 {
     let claude = usage::find_claude(settings.claude_path.as_deref(), &paths.home);
     let now = unix_now();
     let mut engine = Engine::new(settings.clone());
+    engine.set_home(paths.home.clone());
     engine.set_appearance(clawdmeter_core::platform::system_appearance().unwrap_or_default());
     engine.restore_blocks(&backoff::load_blocks(&paths.usage_blocks_file()), now);
     // A blocked account isn't asked: a call during a block lengthens it.
@@ -662,5 +1019,154 @@ pub fn once(paths: &Paths) -> i32 {
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(ver: &str) -> DeviceInfo {
+        DeviceInfo {
+            env: "waveshare_amoled_216".into(),
+            ver: ver.into(),
+            rev: String::new(),
+            ota_slot: 1,
+            ota_proto: 1,
+        }
+    }
+
+    #[test]
+    fn a_reconnect_after_an_update_checks_the_version() {
+        let check = |info: Option<&DeviceInfo>, now: i64, linked: Option<i64>, acked: Option<i64>| {
+            restart_check("v1.10.0", false, 100, now, info, linked, acked)
+        };
+        let new = info("1.10.0");
+        let old = info("v1.9.0");
+        // The new version, with or without the v: done once the board acked a
+        // payload and the link held (or the link held a while on its own).
+        assert_eq!(check(Some(&new), 105, Some(104), None), None, "just connected");
+        assert_eq!(check(Some(&new), 120, Some(104), Some(106)), None, "acked, not settled yet");
+        assert_eq!(
+            check(Some(&new), 126, Some(110), Some(106)),
+            Some(FirmwareUpdate::Done { version: "v1.10.0".into(), at: 126, reinstall: false })
+        );
+        // With no ack (nothing written, or a write the board dropped or
+        // couldn't parse), not before the board keeps the image on its own, a
+        // minute after the link (until then a reset would still go back).
+        assert_eq!(check(Some(&new), 134, Some(104), None), None, "30 s of link alone");
+        assert_eq!(check(Some(&new), 164, Some(104), None), None, "the board's own minute");
+        assert!(matches!(check(Some(&new), 179, Some(104), None), Some(FirmwareUpdate::Done { .. })));
+        // The old version right after DONE may be the old firmware before its
+        // restart; later, it went back.
+        assert_eq!(check(Some(&old), 105, Some(104), Some(104)), None);
+        let Some(FirmwareUpdate::Failed { error, .. }) = check(Some(&old), 121, Some(115), None) else {
+            panic!("still the old version after the settle time")
+        };
+        assert!(error.contains("didn't take") && error.contains("v1.9.0"), "{error}");
+        // No INFO (disconnected, or the read failed): wait, then say which.
+        assert_eq!(check(None, 200, None, None), None);
+        let Some(FirmwareUpdate::Failed { error, .. }) = check(None, 221, None, None) else { panic!() };
+        assert!(error.contains("hasn't reconnected"), "{error}");
+        let Some(FirmwareUpdate::Failed { error, .. }) = check(None, 221, Some(150), None) else { panic!() };
+        assert!(error.contains("didn't say"), "{error}");
+    }
+
+    #[test]
+    fn a_reinstall_reports_only_the_version_it_runs() {
+        // The same version before and after: a board that went back to its
+        // old copy reads the same, so the result says so rather than
+        // claiming the new copy was kept.
+        let same = info("v1.10.0");
+        assert_eq!(
+            restart_check("v1.10.0", true, 100, 126, Some(&same), Some(110), Some(106)),
+            Some(FirmwareUpdate::Done { version: "v1.10.0".into(), at: 126, reinstall: true })
+        );
+    }
+
+    // "Done" on the link alone must come after the board's own keep with no
+    // payload, with room for the encryption and the checks' granularity.
+    #[test]
+    fn the_link_alone_waits_past_the_boards_own_minute() {
+        let ota = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../firmware/src/ota.cpp");
+        let Ok(src) = std::fs::read_to_string(&ota) else {
+            eprintln!("firmware source not found at {}; skipping", ota.display());
+            return;
+        };
+        let confirm_ms: i64 = src
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("static const uint32_t CONFIRM_AFTER_MS = "))
+            .and_then(|v| v.trim_end_matches(';').trim().parse().ok())
+            .expect("CONFIRM_AFTER_MS in ota.cpp");
+        assert!(
+            UPDATE_LINK_SETTLE_SECS * 1000 >= confirm_ms + 10_000,
+            "UPDATE_LINK_SETTLE_SECS ({UPDATE_LINK_SETTLE_SECS} s) must outlast CONFIRM_AFTER_MS ({confirm_ms} ms) by 10 s"
+        );
+    }
+
+    #[test]
+    fn only_a_finished_update_lets_another_start() {
+        let v = || "v1".to_string();
+        assert!(FirmwareUpdate::Starting { version: v() }.running());
+        assert!(FirmwareUpdate::Confirming { version: v() }.running());
+        assert!(FirmwareUpdate::Restarting { version: v(), since: 0, reinstall: false }.running());
+        assert!(!FirmwareUpdate::Done { version: v(), at: 0, reinstall: false }.running());
+        assert!(!FirmwareUpdate::Failed { version: v(), error: String::new(), at: 0 }.running());
+    }
+
+    #[test]
+    fn a_request_needs_a_board_that_takes_updates() {
+        let req = FirmwareRequest {
+            image: "/nonexistent".into(),
+            env: "waveshare_amoled_216".into(),
+            version: "v1.10.0".into(),
+            sha256: String::new(),
+            id: 1,
+        };
+        let err = start_update(None, &req).err().unwrap();
+        assert_eq!(err, "The board isn't connected over Bluetooth.");
+    }
+
+    // The board's "Next account" button: each press saves the next choice,
+    // the most recent account included, and the engine takes it at once;
+    // with one account it does nothing.
+    #[test]
+    fn next_account_button_cycles_and_applies() {
+        use clawdmeter_core::usage::{SessionLimit, Window};
+        let root = std::env::temp_dir().join(format!("cm-daemon-next-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths::under(&root);
+        std::fs::create_dir_all(&paths.state_dir).unwrap();
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::write(&paths.config_file, format!("config_dirs = {}, {}\ncodex_dirs =\n", a.display(), b.display()))
+            .unwrap();
+        let now = unix_now();
+        let reading = |pct| clawdmeter_core::UsageReading {
+            session: Some(Window { pct, resets_at: None }),
+            session_limit: SessionLimit::Applies,
+            ..Default::default()
+        };
+        let mut engine = Engine::new(Settings::load(&paths).unwrap());
+        engine.on_poll_results(now, vec![(a.clone(), Ok(reading(10))), (b.clone(), Ok(reading(5)))]);
+        assert_eq!(engine.status(now).active_account, Some(a.clone()), "the highest, before any rise");
+        let mut claude = None;
+        let chosen = |e: &Engine| e.settings().device_account.clone();
+        next_device_account(&paths, &mut engine, &mut claude, now);
+        assert_eq!(chosen(&engine), Some(a.clone()), "a, chosen: the same numbers, shown without \"Auto:\"");
+        assert_eq!(Settings::load(&paths).unwrap().device_account, Some(a.clone()), "saved");
+        next_device_account(&paths, &mut engine, &mut claude, now);
+        assert_eq!(chosen(&engine), Some(b.clone()));
+        assert_eq!(engine.status(now).active_account, Some(b.clone()), "taken at once");
+        next_device_account(&paths, &mut engine, &mut claude, now);
+        assert_eq!(chosen(&engine), None, "round to the most recent account (a)");
+        assert!(!std::fs::read_to_string(&paths.config_file).unwrap().contains("device_account"));
+        assert_eq!(engine.status(now).active_account, Some(a.clone()));
+
+        std::fs::write(&paths.config_file, format!("config_dirs = {}\ncodex_dirs =\n", a.display())).unwrap();
+        let mut engine = Engine::new(Settings::load(&paths).unwrap());
+        engine.on_poll_results(now, vec![(a, Ok(reading(10)))]);
+        next_device_account(&paths, &mut engine, &mut claude, now);
+        assert!(!std::fs::read_to_string(&paths.config_file).unwrap().contains("device_account"), "one account");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

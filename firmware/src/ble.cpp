@@ -9,6 +9,11 @@
 #endif
 #include <Preferences.h>
 
+#include "build_info.h"
+#include "hal/board_info_hal.h"
+#include "ota.h"
+#include "ota_proto.h"
+
 #define DEVICE_NAME "Clawdmeter"
 
 // Custom GATT UUIDs for data channel
@@ -16,7 +21,9 @@
 #define RX_CHAR_UUID        "4c41555a-4465-7669-6365-000000000002"  // host writes here
 #define TX_CHAR_UUID        "4c41555a-4465-7669-6365-000000000003"  // device ack/nack notifies
 #define REQ_CHAR_UUID       "4c41555a-4465-7669-6365-000000000004"  // device-initiated refresh request
-#define AUTH_CHAR_UUID      "4c41555a-4465-7669-6365-000000000005"  // host writes tokens / WiFi (cloud.h)
+#define AUTH_CHAR_UUID      "4c41555a-4465-7669-6365-000000000007"  // host writes tokens / WiFi (cloud.h; this fork)
+#define INFO_CHAR_UUID      "4c41555a-4465-7669-6365-000000000005"  // read: env, version, update slot
+#define OTA_CHAR_UUID       "4c41555a-4465-7669-6365-000000000006"  // firmware update frames (ota_proto.h)
 
 #define BLE_BUF_SIZE 512
 
@@ -81,7 +88,7 @@ static const uint8_t HID_REPORT_MAP[] = {
 // map). On the first boot with a new value the device sends Service Changed,
 // which NimBLE delivers to bonded hosts when they next connect, so they
 // rediscover instead of using a cached table.
-#define GATT_REVISION 4
+#define GATT_REVISION 5   // this fork: upstream 4 plus AUTH (0007)
 
 static NimBLEServer* server = nullptr;
 static NimBLEHIDDevice* hid_dev = nullptr;
@@ -91,9 +98,12 @@ static NimBLECharacteristic* tx_char = nullptr;
 static NimBLECharacteristic* rx_char = nullptr;
 static NimBLECharacteristic* req_char = nullptr;
 static NimBLECharacteristic* auth_char = nullptr;
+static NimBLECharacteristic* info_char = nullptr;
+static NimBLECharacteristic* ota_char = nullptr;
 
 static ble_state_t state = BLE_STATE_INIT;
 static bool need_advertise = false;
+static volatile bool advertising_held = false;   // ble_hold_advertising
 
 // One-shot supervision-timeout pushback (see onConnParamsUpdate). Written by
 // NimBLE host-task callbacks, consumed by ble_tick() on the loop task.
@@ -102,6 +112,7 @@ static const uint16_t DESIRED_TIMEOUT   = 600;   // ×10ms = 6s, matches PPCP
 static volatile uint16_t param_fix_handle = CONN_HANDLE_NONE;  // pending retry
 static volatile uint32_t param_fix_at_ms  = 0;                 // when to send it
 static volatile uint16_t param_fix_spent  = CONN_HANDLE_NONE;  // one per connection
+static volatile uint16_t param_fix_latency = 0;                // the central's latency
 // RX writes land in rx_buf on the NimBLE host task (core 0); the loop parses
 // on core 1. Both sides copy under rx_lock, and the loop parses its own copy
 // (parse_buf), so a write never changes the text mid-parse.
@@ -203,6 +214,14 @@ static void start_advertising() {
     scanResp.setCompleteServices(NimBLEUUID(SERVICE_UUID));
     adv->setScanResponseData(scanResp);
     adv->enableScanResponse(true);
+#ifdef BLE_CONNECTED_ADV_INTERVAL
+    // Re-advertising only fills the second connection slot; an env that sets
+    // this (×0.625 ms) slows it down so a whole connection costs less battery.
+    if (server && server->getConnectedCount() > 0) {
+        adv->setMinInterval(BLE_CONNECTED_ADV_INTERVAL);
+        adv->setMaxInterval(BLE_CONNECTED_ADV_INTERVAL);
+    }
+#endif
     bool ok = adv->start();
     // Only reflect ADVERTISING in the UI state when no client is connected.
     // With MAX_CONNECTIONS=2, onConnect re-advertises to fill the second slot;
@@ -216,16 +235,18 @@ static void start_advertising() {
         server ? (unsigned)server->getConnectedCount() : 0);
 }
 
-// Who gets an HID input report: the peers that subscribed to it over an
-// encrypted link, so a central in the spare connection slot that never paired
-// gets no keystrokes. NimBLE reports a bonded host's stored subscriptions when
-// it reconnects as well as new ones. Each report goes out with its own bytes:
-// a bare notify() only queues an update and NimBLE reads the characteristic
-// when it sends, so reports set in quick succession (modifiers, key, release)
-// would all go out as the last.
-class HidReportSubscribers : public NimBLECharacteristicCallbacks {
+// Who gets a notification sent with its own bytes. HID input reports go to
+// the peers that subscribed over an encrypted link (`encrypted_only`), so a
+// central in the spare connection slot that never paired gets no keystrokes;
+// the TX device events ({"dismiss":true}, {"next":true}) to any subscriber.
+// NimBLE reports a bonded host's stored subscriptions when it reconnects as
+// well as new ones. Each notification goes out with its own bytes: a bare
+// notify() only queues an update and NimBLE reads the characteristic when it
+// sends, so values set in quick succession (modifiers, key, release; an
+// event, then a write's ack) would all go out as the last.
+class NotifySubscribers : public NimBLECharacteristicCallbacks {
 public:
-    HidReportSubscribers() {
+    explicit NotifySubscribers(bool encrypted_only = true) : encrypted_only(encrypted_only) {
         for (uint16_t& h : handles) h = CONN_HANDLE_NONE;
     }
 
@@ -251,17 +272,20 @@ public:
     bool send(NimBLECharacteristic* chr, const uint8_t* report, size_t len) const {
         bool ok = true;
         for (uint16_t h : handles) {
-            if (h == CONN_HANDLE_NONE || !server->getPeerInfoByHandle(h).isEncrypted()) continue;
+            if (h == CONN_HANDLE_NONE) continue;
+            if (encrypted_only && !server->getPeerInfoByHandle(h).isEncrypted()) continue;
             ok = chr->notify(report, len, h) && ok;
         }
         return ok;
     }
 
 private:
+    bool encrypted_only;
     uint16_t handles[CONFIG_BT_NIMBLE_MAX_CONNECTIONS];
 };
 
-static HidReportSubscribers kbd_subscribers, consumer_subscribers;
+static NotifySubscribers kbd_subscribers, consumer_subscribers;
+static NotifySubscribers tx_subscribers(false);
 
 // The last report of each kind that a subscriber didn't take; ble_tick()
 // sends it again. A report is the whole state, so a resend can't reorder.
@@ -310,6 +334,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
         if (param_fix_spent  == info.getConnHandle()) param_fix_spent  = CONN_HANDLE_NONE;
         kbd_subscribers.drop(info.getConnHandle());
         consumer_subscribers.drop(info.getConnHandle());
+        ota_on_disconnect(info.getConnHandle());
+        tx_subscribers.drop(info.getConnHandle());
         Serial.printf("BLE: disconnected (reason=%d, remaining=%u)\n",
             reason, (unsigned)s->getConnectedCount());
     }
@@ -331,8 +357,9 @@ class ServerCallbacks : public NimBLEServerCallbacks {
             info.getConnLatency(), info.getConnTimeout(), info.getConnTimeout() * 10);
         if (info.getConnTimeout() < DESIRED_TIMEOUT &&
             info.getConnHandle() != param_fix_spent) {
-            param_fix_handle = info.getConnHandle();
-            param_fix_at_ms  = millis() + 2000;
+            param_fix_handle  = info.getConnHandle();
+            param_fix_latency = info.getConnLatency();
+            param_fix_at_ms   = millis() + 2000;
         }
     }
 
@@ -348,8 +375,9 @@ class ServerCallbacks : public NimBLEServerCallbacks {
         // also arm here, not just in onConnParamsUpdate.
         if (info.getConnTimeout() < DESIRED_TIMEOUT &&
             info.getConnHandle() != param_fix_spent) {
-            param_fix_handle = info.getConnHandle();
-            param_fix_at_ms  = millis() + 2000;
+            param_fix_handle  = info.getConnHandle();
+            param_fix_latency = info.getConnLatency();
+            param_fix_at_ms   = millis() + 2000;
         }
         if (id == ZERO_ADDR) return;
         if (!owner_set) {
@@ -358,7 +386,11 @@ class ServerCallbacks : public NimBLEServerCallbacks {
             Serial.printf("BLE: rejecting non-owner %s (owner=%s)\n", id.c_str(), owner_addr);
             NimBLEDevice::deleteBond(info.getIdAddress());
             server->disconnect(info);
+            return;
         }
+        // The owner is back over this firmware: a freshly updated image can
+        // be kept (ota.h).
+        if (info.isEncrypted()) ota_on_owner_link();
     }
 
 };
@@ -417,6 +449,20 @@ class AuthCallbacks : public NimBLECharacteristicCallbacks {
         auth_ready = true;
         portEXIT_CRITICAL(&rx_lock);
         chr->setValue((const uint8_t*)"", 0);   // don't keep a token readable in the attribute
+    }
+};
+
+// Firmware update frames (ota_proto.h): only the owner, over an encrypted
+// link, and they never claim ownership the way a first RX write does.
+class OtaCallbacks : public NimBLECharacteristicCallbacks {
+    void onWrite(NimBLECharacteristic* chr, NimBLEConnInfo& info) override {
+        std::string id = info.getIdAddress().toString();
+        if (!info.isEncrypted() || !owner_set || strcmp(id.c_str(), owner_addr) != 0) {
+            Serial.printf("BLE: dropping OTA write from %s (enc=%d)\n", id.c_str(), info.isEncrypted() ? 1 : 0);
+            return;
+        }
+        NimBLEAttValue v = chr->getValue();
+        ota_on_frame(v.data(), v.length(), info.getConnHandle(), info.getMTU());
     }
 };
 
@@ -540,6 +586,7 @@ void ble_init(void) {
         TX_CHAR_UUID,
         NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY
     );
+    tx_char->setCallbacks(&tx_subscribers);
 
     req_char = svc->createCharacteristic(
         REQ_CHAR_UUID,
@@ -547,6 +594,23 @@ void ble_init(void) {
     );
     static ReqCallbacks reqCb;
     req_char->setCallbacks(&reqCb);
+
+    // Who this is, for the app: the env picks the update image, the version
+    // says whether one is due, `ota` is the update slot's size (0: USB only)
+    // and `otav` the update protocol (ota_proto.h).
+    info_char = svc->createCharacteristic(INFO_CHAR_UUID, NIMBLE_PROPERTY::READ);
+    char info[160];
+    snprintf(info, sizeof(info), "{\"env\":\"%s\",\"ver\":\"%s\",\"rev\":\"%s\",\"ota\":%lu,\"otav\":%d}",
+             CLAWD_ENV, CLAWD_VERSION, board_hal_rev(), (unsigned long)ota_slot_size(), OTA_PROTO_VERSION);
+    info_char->setValue((const uint8_t*)info, strlen(info));
+
+    // Encrypted writes only: on a link not yet encrypted the stack refuses
+    // the write (the host then pairs and retries) instead of the callback
+    // dropping it, which would leave the app waiting.
+    ota_char = svc->createCharacteristic(
+        OTA_CHAR_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC);
+    static OtaCallbacks otaCb;
+    ota_char->setCallbacks(&otaCb);
 
     svc->start();
     server->start();
@@ -559,7 +623,7 @@ void ble_init(void) {
 void ble_tick(void) {
     if (need_advertise) {
         need_advertise = false;
-        start_advertising();
+        if (!advertising_held) start_advertising();
     }
     // NimBLE stops advertising on every incoming connection and starts again
     // only through our callbacks. A connect it can't finish (neither onConnect
@@ -569,7 +633,9 @@ void ble_tick(void) {
     static uint32_t adv_off_since = 0;
     // Not while the host is resyncing after a reset: NimBLE restarts
     // advertising itself on sync, from its own task.
-    if (server && ble_hs_synced() && server->getConnectedCount() < CONFIG_BT_NIMBLE_MAX_CONNECTIONS &&
+    // Not while a verified update holds it off before its restart either.
+    if (server && !advertising_held && ble_hs_synced() &&
+        server->getConnectedCount() < CONFIG_BT_NIMBLE_MAX_CONNECTIONS &&
         !NimBLEDevice::getAdvertising()->isAdvertising()) {
         if (adv_off_since == 0) {
             adv_off_since = millis() | 1;
@@ -595,8 +661,13 @@ void ble_tick(void) {
         param_fix_handle = CONN_HANDLE_NONE;
         param_fix_spent  = h;
         if (server && server->getConnectedCount() > 0) {
+            // An env that allows latency keeps a higher one the central chose
+            // (macOS offers 22), capped so (1 + lat) × 30 ms × 2 stays under
+            // the 6 s timeout. Envs with PPCP latency 0 still ask for 0.
+            uint16_t lat = MYNEWT_VAL_BLE_SVC_GAP_PPCP_SLAVE_LATENCY;
+            if (lat && param_fix_latency > lat) lat = param_fix_latency < 90 ? param_fix_latency : 90;
             Serial.println("BLE: requesting 6s supervision timeout");
-            server->updateConnParams(h, 12, 24, 0, DESIRED_TIMEOUT);
+            server->updateConnParams(h, 12, 24, lat, DESIRED_TIMEOUT);
         }
     }
 }
@@ -659,6 +730,11 @@ void ble_print_status(void) {
     }
 }
 
+void ble_hold_advertising(void) {
+    advertising_held = true;
+    NimBLEDevice::stopAdvertising();
+}
+
 void ble_disconnect_all(void) {
     if (!server) return;
     // Collect the handles first: each disconnect shrinks the peer list.
@@ -695,24 +771,35 @@ const char* ble_get_data(void) {
     return parse_buf;
 }
 
+// Acks go out like the events (tx_send_event, below): a bare notify()
+// reads TX when NimBLE sends, so a later event could go out twice.
+static void tx_send_event(void);
+
 void ble_send_ack(void) {
     if (state == BLE_STATE_CONNECTED && tx_char) {
         tx_char->setValue("{\"ack\":true}");
-        tx_char->notify();
+        tx_send_event();
     }
 }
 
 void ble_send_nack(void) {
     if (state == BLE_STATE_CONNECTED && tx_char) {
         tx_char->setValue("{\"err\":true}");
-        tx_char->notify();
+        tx_send_event();
     }
+}
+
+// The TX value just set, to each subscriber with its own bytes, so an ack
+// set later in the same loop pass can't replace an event before it's sent.
+static void tx_send_event(void) {
+    const NimBLEAttValue v = tx_char->getValue();
+    tx_subscribers.send(tx_char, v.data(), v.size());
 }
 
 void ble_send_dismiss(void) {
     if (state == BLE_STATE_CONNECTED && tx_char) {
         tx_char->setValue("{\"dismiss\":true}");
-        tx_char->notify();
+        tx_send_event();
         Serial.println("BLE: alert dismissed on the device");
     }
 }
@@ -722,8 +809,22 @@ void ble_send_view(int idx) {
         char msg[24];
         snprintf(msg, sizeof(msg), "{\"view\":%d}", idx);
         tx_char->setValue((const uint8_t*)msg, strlen(msg));
-        tx_char->notify();
+        tx_send_event();
         Serial.printf("BLE: account %d chosen on the device\n", idx);
+    }
+}
+
+void ble_ota_reply(const uint8_t* data, size_t len, uint16_t conn) {
+    // With its own bytes, so a quick AT then RESEND can't both go out as the
+    // last value (see NotifySubscribers).
+    if (state == BLE_STATE_CONNECTED && tx_char) tx_char->notify(data, len, conn);
+}
+
+void ble_send_next_account(void) {
+    if (state == BLE_STATE_CONNECTED && tx_char) {
+        tx_char->setValue("{\"next\":true}");
+        tx_send_event();
+        Serial.println("BLE: next account asked for");
     }
 }
 

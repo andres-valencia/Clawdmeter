@@ -1,5 +1,6 @@
 #include "signals.h"
 #include "usage_rate.h"
+#include <string.h>
 
 // Pure: no Arduino. See signals.h.
 
@@ -9,7 +10,10 @@ static uint32_t last_seq   = 0;
 static char     last_event = '\0';
 static int      sessions   = -1;
 static int      meter_kind = -1;   // usage_meter_kind of the last real sample
-static int      account    = -1;   // usage_account of the last real sample
+#define ACCOUNT_NONE_YET (-2)
+static int      account    = ACCOUNT_NONE_YET;   // usage_account of the last real sample (this fork: by `ai`; -1 = one account)
+static char     shown_account[sizeof(((UsageData*)0)->account)] = "";   // `an` of the last payload with one
+static bool     shown_auto = false;  // its `al`
 
 void signals_clear(void) {
     hooks_seen = false;
@@ -18,7 +22,9 @@ void signals_clear(void) {
     last_event = '\0';
     sessions = -1;
     meter_kind = -1;
-    account = -1;
+    account = ACCOUNT_NONE_YET;
+    shown_account[0] = '\0';
+    shown_auto = false;
     usage_rate_clear();
 }
 
@@ -54,15 +60,27 @@ SignalsUpdate signals_ingest_at(const UsageData* d, uint32_t now_ms) {
         }
         meter_kind = kind;
         // Another account's numbers (the user switched, or the app did):
-        // not comparable either, and never a reset.
+        // not comparable either, and never a reset. This fork goes by the
+        // account's index (`ai`), which the device's own WiFi reads carry
+        // too; upstream goes by the name (`an`), which they don't. As there,
+        // none (one account) counts as an account: adding a second one, or
+        // going back to one, starts over too.
         const int acct = usage_account(d);
-        if (acct >= 0) {
-            if (account >= 0 && acct != account && !u.meter_kind_changed) {
-                usage_rate_restart();
-                u.meter_kind_changed = true;
-            }
-            account = acct;
+        if (account != ACCOUNT_NONE_YET && acct != account && !u.meter_kind_changed) {
+            usage_rate_restart();
+            u.meter_kind_changed = true;
         }
+        account = acct;
+    }
+    // The account on the device changed, or how it was picked (`al`: the
+    // most recent one or a chosen one), in any payload naming one,
+    // replays and Codex included: the UI names it for a moment. The first
+    // name since boot is a baseline.
+    if (d->account[0]) {
+        u.account_switched = shown_account[0]
+                          && (strcmp(d->account, shown_account) != 0 || d->account_auto != shown_auto);
+        memcpy(shown_account, d->account, sizeof(shown_account));
+        shown_auto = d->account_auto;
     }
     u.session_reset = usage_rate_sample_at(now_ms, d->session_pct, !real_sample);
 

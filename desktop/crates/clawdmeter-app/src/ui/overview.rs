@@ -499,7 +499,7 @@ impl Render for OverviewView {
         // drop-down's least width.
         let mute = t.mute;
         let note_el = move |n: SharedString| {
-            one_line(second_line(div()).debug_selector(|| "refresh-note".into()).text_color(mute)).child(n)
+            one_line(second_line(div()).debug_selector(|| "refresh-note".into()).text_color(mute), n)
         };
         let has_button = refresh.is_some();
         let controls = match (several, refresh) {
@@ -545,12 +545,14 @@ impl Render for OverviewView {
                     .children(note.map(|n| note_el(n).text_right()))
             }
         };
-        // When the row runs short, the controls shrink a hundred times faster
-        // than the title column (the weights are relative, and scaled by each
-        // side's width), so the title only truncates once they are down to
-        // their least.
+        // When the row runs short, the controls give way and the title column
+        // keeps its width until they are down to their least. The weights
+        // are relative and scaled by each side's width, so 100 still left
+        // the column about 1 % of the shortfall: a pixel or so, enough to
+        // cut the last letters of the account line while the refresh note
+        // had room.
         let controls = controls.map(|mut d| {
-            d.style().flex_shrink = Some(100.);
+            d.style().flex_shrink = Some(10_000.);
             d
         });
         let title = title
@@ -591,12 +593,17 @@ impl Render for OverviewView {
                             .child(dot(&t, tone))
                             .child(title),
                     )
-                    .child(
-                        one_line(second_line(div()))
+                    .child(one_line(
+                        second_line(div())
+                            // With the drop-down, the account line takes the
+                            // column's width but doesn't set it: a long
+                            // folder is cut short before the drop-down's
+                            // label is.
+                            .when(several, |d| d.w_0().min_w_full())
                             .debug_selector(|| "header-sub".into())
-                            .text_color(t.mute)
-                            .child(sub),
-                    ),
+                            .text_color(t.mute),
+                        sub,
+                    )),
             )
             .child(controls);
         // The page's foot: the chime on this computer (bell and switch, the
@@ -682,8 +689,15 @@ impl Render for OverviewView {
         }
         if let Some(tag) = self.firmware_nudge() {
             let v = tag.trim_start_matches('v').to_owned();
+            // A connected board whose firmware takes updates over Bluetooth
+            // needs no cable.
+            let how = if self.snap.as_ref().is_some_and(|s| s.link == "connected" && s.device_ota == Some(true)) {
+                "It can be installed over Bluetooth."
+            } else {
+                "Connect USB to update."
+            };
             page = page.child(
-                notice(&t, Tone::Accent, format!("Firmware v{v} is available. Connect USB to update.")).child(
+                notice(&t, Tone::Accent, format!("Firmware v{v} is available. {how}")).child(
                     div()
                         .flex()
                         .gap(px(10.))

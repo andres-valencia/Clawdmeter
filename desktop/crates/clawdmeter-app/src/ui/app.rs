@@ -383,6 +383,7 @@ mod tests {
 
     use super::*;
     use crate::ui::flasher::tests::FakeBoard;
+    use crate::ui::overview::MOST_RECENT;
     use crate::ui::theme::FONT_DISPLAY;
 
     /// How wide `text` is on one line in `family` at `size` px.
@@ -613,6 +614,60 @@ mod tests {
         assert!(refresh.right() <= px(720. - 32.), "{refresh:?}");
         let clawd = cx.debug_bounds("header-clawd").expect("Clawd");
         assert_eq!(clawd.size.width, px(72.), "compact below 760 px");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // What the header's one-line texts draw (`widgets::one_line`): with
+    // gpui 0.2.2's own ellipsis the drop-down drew "Mos" and the account
+    // line "~/." in any window. With two accounts and a long folder, the
+    // account line gives way to the drop-down, which reads "Most recent"
+    // in full from the default window up and keeps "Most" in the narrowest
+    // (the test's text system is wider than the real fonts, which fit it
+    // whole there too); each text is whole or a prefix ending in "…".
+    // Narrow, wide, then narrow again, as a resize goes.
+    #[gpui::test]
+    fn the_header_lines_draw_whole_or_with_an_ellipsis(cx: &mut TestAppContext) {
+        use crate::ui::widgets::drawn;
+        let root = std::env::temp_dir().join(format!("cm-app-ellipsis-{}", std::process::id()));
+        let (claude, codex) = (root.join(".claude-personal"), root.join(".codex"));
+        let config = format!("config_dirs = {}\ncodex_dirs = {}\n", claude.display(), codex.display());
+        let (paths, _view, _overview, cx) = overview_window(cx, &root, &config, &claude);
+        let now = clawdmeter_core::unix_now();
+        let snap = ipc::StatusSnapshot {
+            updated_at: now,
+            account: Some(claude.display().to_string()),
+            link: "connected".into(),
+            read_at: Some(now - 120),
+            ..Default::default()
+        };
+        ipc::write_status(&paths, &snap).unwrap();
+        cx.executor().advance_clock(REFRESH * 2);
+        cx.run_until_parked();
+        let sub = "~/.claude-personal · updated 2 min ago";
+        let whole_or_cut = |full: &str, at: f32| {
+            let shown = drawn(full).unwrap_or_else(|| panic!("{full:?} not drawn at {at} px"));
+            let kept = shown.strip_suffix('…').unwrap_or_else(|| {
+                assert_eq!(shown, full, "at {at} px");
+                &shown
+            });
+            assert!(full.starts_with(kept), "at {at} px {full:?} drew {shown:?}");
+            shown
+        };
+        for width in [720., 1200., 880., 720.] {
+            crate::ui::widgets::forget_drawn();
+            cx.simulate_resize(gpui::size(px(width), px(640.)));
+            cx.run_until_parked();
+            let label = whole_or_cut(MOST_RECENT, width);
+            if width >= 880. {
+                assert_eq!(label, MOST_RECENT, "at {width} px");
+            } else {
+                assert!(label.starts_with("Most"), "at {width} px the drop-down drew {label:?}");
+            }
+            let line = whole_or_cut(sub, width);
+            if width >= 1200. {
+                assert_eq!(line, sub, "at {width} px");
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -848,6 +903,9 @@ mod tests {
         cx.executor().advance_clock(REFRESH * 2);
         click(cx, "app-update");
         view.read_with(cx, |v, _| assert_eq!(v.page(), Page::Update));
+        // The menu button's label, in a block parent, is drawn whole.
+        let drawn = crate::ui::widgets::drawn;
+        assert_eq!(drawn("Download 999.0.0").as_deref(), Some("Download 999.0.0"));
 
         click(cx, "update-download");
         update.read_with(cx, |u, _| assert!(u.menu_open()));
@@ -868,6 +926,7 @@ mod tests {
         update.update(cx, |u, _| u.show_download_state("v999.0.0", "failed"));
         click(cx, "update-download");
         update.read_with(cx, |u, _| assert!(u.menu_open()));
+        assert_eq!(drawn("Try again").as_deref(), Some("Try again"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

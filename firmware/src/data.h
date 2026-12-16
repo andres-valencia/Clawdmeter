@@ -6,7 +6,7 @@
 // Plain data, no Arduino types, so payload parsing and the signal logic can be
 // unit-tested on the host (test/test_signals).
 
-// Several accounts (`ai`, `an`, `al`, `o`): the app names the account its
+// Several accounts (`ai`, `ac`, `at`, `o`; this fork): the app names the account its
 // numbers belong to and sends the others' latest numbers along, so the
 // device can show any of them on its own (accounts.h).
 #define ACCT_LABEL_LEN  11   // 10 characters + NUL (the app's ACCOUNT_LABEL_MAX)
@@ -55,6 +55,14 @@ struct UsageData {
     bool codex;              // `pv` "codex": an OpenAI Codex account (a trial). The
                              //   numbers are drawn on the Codex screen (white bars,
                              //   "Codex" pill) and never reach Clawd's rate math
+    char account[25];        // `an` the shown account's short name ("~/.codex"),
+                             //   printable ASCII, at most 24; "" = absent (one
+                             //   account, or an older app). A change tells the
+                             //   account apart (signals) and shows it for a
+                             //   moment (ui)
+    bool account_auto;       // `al` 1: that account is the most recent one
+                             //   (the app picks it), not one chosen; shown
+                             //   as "Auto: <name>"
     int16_t resets_held;     // `rc` Codex reset credits held (0-999); -1 = absent:
                              //   no Resets card
     int8_t  resets_expiry_n; // `rx` how many expiry dates came (0-10); -1 = absent
@@ -64,6 +72,10 @@ struct UsageData {
     int period_days;         // total billing period length in days (Enterprise)
     char reset_date[12];     // formatted reset date e.g. "Jul 1" (Enterprise)
     long clock_epoch;        // local wall-clock epoch (s) from the app; 0 = not provided
+    long reset_epoch;        // `lt` the same for the reset lines alone, while the title clock is off; 0 = not provided
+    int16_t session_shift;   // `so` minutes the clock moves (daylight saving) before the session
+                             //   reset, e.g. -60; 0 = none or not sent
+    int16_t weekly_shift;    // `wo` the same before the weekly reset
     int  clock_fmt;          // 12 or 24 (hour format from the app); defaults to 24
     // ---- Fast clock (Claude Code hooks via the app). All optional: an older
     // app sends none of them and the fields read as "absent" below, which
@@ -80,6 +92,7 @@ struct UsageData {
     int8_t   liveliness;     // `lv` 1-5 (clamped); -1 = absent (keep the saved level)
     int16_t  attn_anim_s;    // `aa` attention animation, seconds 0-120 (0 = off); -1 = absent
     int8_t   pace_marker;    // `pm` 1 = pace marker on the usage bars, 0 = off; -1 = absent
+    int8_t   reset_time;     // `rt` how the reset lines read: a ResetTimeMode; -1 = absent
     int16_t  screensaver;    // `ss` screensaver after this many quiet minutes, 0-60 (0 = never); -1 = absent
     int8_t   tap_face;       // `pk` 1 = a tap on the meters raises the face, 0 = it doesn't; -1 = absent
     int8_t   display_sleep;  // `ds` when the panel goes dark on its own: a DisplaySleepMode; -1 = absent
@@ -92,8 +105,8 @@ struct UsageData {
     uint32_t theme[TH_COUNT];// `th` the palette, 0xRRGGBB per token (theme_palette.h)
     // ---- Several accounts (optional; see usage_account() below).
     int8_t   acct_idx;       // `ai` which account these numbers are; -1 = absent
-    int8_t   acct_count;     // `an` accounts the app has; 0 = absent
-    char     acct_label[ACCT_LABEL_LEN];   // `al` this account's name; "" = absent
+    int8_t   acct_count;     // `ac` accounts the app has; 0 = absent
+    char     acct_label[ACCT_LABEL_LEN];   // `at` this account's name; "" = absent
     int8_t   acct_problem;   // `af` the app can't read this account: an AcctProblem
     bool     acct_no_numbers;// these meters are an account never read (dashes)
     uint8_t  other_count;    // entries read from `o`

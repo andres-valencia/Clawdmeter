@@ -153,6 +153,7 @@ bool ble_has_auth(void) { return false; }
 bool ble_is_bonded(void) { return false; }
 const char* ble_get_auth(void) { return ""; }
 void ble_send_view(int idx) { printf("[sim] TX {\"view\":%d}\n", idx); }
+void ble_send_next_account(void) { printf("[sim] TX {\"next\":true}\n"); }
 void ble_set_battery_level(int pct) { (void)pct; }
 
 void ble_keyboard_report(const uint8_t r[8]) {

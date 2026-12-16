@@ -1,5 +1,6 @@
 #include "payload.h"
 #include "button_action.h"
+#include "reset_time.h"
 #include <ArduinoJson.h>
 #include <string.h>
 
@@ -10,6 +11,15 @@ static void copy_str(char* dst, size_t cap, const char* src) {
     if (n >= cap) n = cap - 1;
     if (n) memcpy(dst, src, n);
     dst[n] = '\0';
+}
+
+// `copy_str`, with anything outside printable ASCII as '?': the status
+// font's glyphs (a multi-byte character becomes several).
+static void copy_ascii(char* dst, size_t cap, const char* src) {
+    copy_str(dst, cap, src);
+    for (char* c = dst; *c; c++) {
+        if ((unsigned char)*c < 0x20 || (unsigned char)*c > 0x7E) *c = '?';
+    }
 }
 
 // A button action (`k1`..`k3`): -1 when absent, not an integer, or a code
@@ -71,6 +81,8 @@ bool payload_parse(const char* json, UsageData* out, const char** err) {
     // absent (unknown, never 0).
     d.codex = strcmp(doc["pv"] | "", "codex") == 0;
     if (d.codex) d.fable_pct = -1;   // Fable is Claude's: never a strip on the Codex screen
+    copy_ascii(d.account, sizeof(d.account), doc["an"] | "");
+    d.account_auto = d.account[0] && doc["al"].as<bool>();
     d.resets_held = clamp_count(doc["rc"]);
     JsonVariant rx = doc["rx"];
     d.resets_expiry_n = -1;
@@ -86,6 +98,10 @@ bool payload_parse(const char* json, UsageData* out, const char** err) {
     d.period_days = doc["pd"] | 30;
     copy_str(d.reset_date, sizeof(d.reset_date), doc["rd"] | "");
     d.clock_epoch = doc["t"] | 0L;
+    d.reset_epoch = doc["lt"] | 0L;
+    d.session_shift = doc["so"] | 0;
+    d.weekly_shift = doc["wo"] | 0;
+    if (d.weekly_only) d.session_shift = d.weekly_shift;   // the week is the main meter
     d.clock_fmt = doc["tf"] | 24;
 
     // ---- fast clock (optional) ----
@@ -126,6 +142,8 @@ bool payload_parse(const char* json, UsageData* out, const char** err) {
 
     JsonVariant pm = doc["pm"];
     d.pace_marker = pm.isNull() ? -1 : (int8_t)((pm | 0) ? 1 : 0);
+    JsonVariant rt = doc["rt"];
+    d.reset_time = rt.isNull() ? -1 : (int8_t)reset_time_mode_clamp(rt | 0);
     JsonVariant ss = doc["ss"];
     if (ss.isNull()) {
         d.screensaver = -1;
@@ -153,10 +171,10 @@ bool payload_parse(const char* json, UsageData* out, const char** err) {
         d.acct_idx = (int8_t)(v < 0 ? 0 : v > 127 ? 127 : v);
     }
     {
-        int v = doc["an"] | 0;
+        int v = doc["ac"] | 0;
         d.acct_count = (int8_t)(v < 0 ? 0 : v > 127 ? 127 : v);
     }
-    copy_str(d.acct_label, sizeof(d.acct_label), doc["al"] | "");
+    copy_str(d.acct_label, sizeof(d.acct_label), doc["at"] | "");
     d.acct_problem = acct_problem(doc["af"]);
     for (JsonVariant entry : doc["o"].as<JsonArray>()) {
         if (d.other_count >= ACCT_OTHERS_MAX) break;

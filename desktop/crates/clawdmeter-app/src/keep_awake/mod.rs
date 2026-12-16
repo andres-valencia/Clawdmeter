@@ -574,17 +574,27 @@ mod tests {
 
     #[test]
     fn picking_an_ended_choice_again_holds_again() {
+        // The thread reads the power before it answers a pick: while the
+        // test holds this, it can't answer one.
+        static GATE: Mutex<()> = Mutex::new(());
+        fn power() -> Option<Power> {
+            drop(GATE.lock());
+            Some(Power::UNKNOWN)
+        }
         let (holds, releases) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let over = Wish::Until(unix_now() - 60);
-        let mut h = Handle::spawn_with(Counting(holds.clone(), releases), || Some(Power::UNKNOWN), over);
+        let mut h = Handle::spawn_with(Counting(holds.clone(), releases), power, over);
         wait_for(|| h.ended());
         // The setting saying the same thing again changes nothing.
         h.set(over);
         assert!(h.ended());
         // A pick is acted on, also of what is already on: the old "ended"
-        // doesn't answer it.
+        // doesn't answer it. The thread ends the pick at once (its time is
+        // over), so it waits at the gate until this is checked.
+        let gate = GATE.lock().unwrap();
         h.pick(over);
-        assert!(!h.ended(), "not before the thread has looked at the pick");
+        assert!(!h.ended(), "not before the thread has answered the pick");
+        drop(gate);
         wait_for(|| h.ended());
         h.pick(Wish::WhileClaudeWorks);
         wait_for(|| h.status() == Status::Holding);
