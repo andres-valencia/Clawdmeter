@@ -1120,14 +1120,14 @@ static const char* first_pill(const UsageData* data, const char* kind) {
     return number + L.pill_pad_x + pill <= inner ? data->acct_label : kind;
 }
 
-static void draw_usage(const UsageData* data);
+static void draw_usage(const UsageData* data, lv_anim_enable_t anim);
 static void update_view_state(void);
 
 void ui_show_account(const UsageData* data) {
     if (!data->valid || !data->ok) return;
     last_data = *data;
     have_last_data = true;
-    draw_usage(data);
+    draw_usage(data, LV_ANIM_ON);
 }
 static void show_data(const UsageData* data, lv_anim_enable_t anim);
 
@@ -1159,11 +1159,11 @@ static void show_data(const UsageData* data, lv_anim_enable_t anim) {
     }
     reset_epoch = data->clock_epoch > 0 ? data->clock_epoch : data->reset_epoch;
 
-    draw_usage(data);
+    draw_usage(data, anim);
 }
 
 // The two cards for `data`: numbers, bars, pills and the account's name.
-static void draw_usage(const UsageData* data) {
+static void draw_usage(const UsageData* data, lv_anim_enable_t anim) {
     int s_pct = (int)(data->session_pct + 0.5f);
     const bool resets_card = codex_resets_card(data);
     // No 5-hour limit: the one card left sits in the middle of the space the
