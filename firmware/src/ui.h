@@ -8,6 +8,9 @@
 // to the director (clawd_director.h); ui only draws the meters.
 
 void ui_init(void);
+// Rebuild the meters, the corner mascot and the performer for a new panel
+// size (display_geometry.h), replaying what they showed. Only between frames.
+void ui_relayout(void);
 void ui_update(const UsageData* data);
 // Draw another account's kept numbers (the account button, accounts.h). Unlike
 // ui_update this is not a new update from the app: the meters' freshness and

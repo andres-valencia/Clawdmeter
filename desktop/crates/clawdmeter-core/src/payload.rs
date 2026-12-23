@@ -2,10 +2,10 @@
 //!
 //! Keys match `payload_parse()` in `firmware/src/payload.cpp`, in the order
 //! the old daemons wrote them, plus the Fable weekly % `wf`, the Codex keys
-//! `pv`, `rc`, `rx`, the additive fast-clock fields `a`, `e`, `es`, `n`, `rp`,
-//! the device settings `lv`, `aa`, `pm`, `ss`, `pk`, `ds`, `qs`, `qe`, `k1`–`k3`,
-//! `th` and `fc`, and this fork's account keys `ai`, `an`, `al`, `af` and `o` (old
-//! firmware ignores unknown keys).
+//! `pv`, `rc`, `rx`, the additive fast-clock fields `a`, `e`, `es`, `n`, `rp`
+//! and the device settings `lv`, `aa`, `pm`, `ss`, `pk`, `ds`, `qs`, `qe`, `k1`–`k3`,
+//! `th`, `ro` and `fc`, and this fork's account keys `ai`, `ac`, `at`, `af` and
+//! `o` (old firmware ignores unknown keys).
 
 use chrono::{DateTime, Datelike, Months, TimeZone, Utc};
 use serde::Serialize;
@@ -253,6 +253,11 @@ pub struct Payload {
     /// device keeps the last value it got.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fc: Option<Rgb>,
+    /// Screen rotation on boards that rotate: -1 = auto, 0-3 = fixed quarter
+    /// turns clockwise ([`crate::config::Rotation::code`]). The device keeps
+    /// the last value it got; other boards ignore it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ro: Option<i8>,
     /// Which account these numbers are: its position in `config_dirs`. Sent
     /// with `ac`, `at` and `o` only when several accounts are configured
     /// (this fork; upstream's `an`/`al` name the account for its own button).
@@ -277,7 +282,7 @@ pub struct Payload {
 pub const PAYLOAD_KEYS: &[&str] = &[
     "s", "sr", "w", "wr", "wf", "st", "acct", "pv", "an", "al", "rc", "rx", "tp", "pd", "rd", "t", "tf", "lt", "so",
     "wo", "c", "ok", "b", "m", "x", "a", "e", "es", "n", "rp", "lv", "aa", "pm", "rt", "ss", "pk", "ds", "qs", "qe",
-    "k1", "k2", "k3", "th", "fc", "ai", "ac", "at", "af", "o",
+    "k1", "k2", "k3", "th", "fc", "ro", "ai", "ac", "at", "af", "o",
 ];
 
 /// The fast-clock keys added in v0.4 (old firmware ignores them).
@@ -1041,6 +1046,7 @@ mod tests {
             k3: Some(chord),
             th: Some(Palette::default()),
             // One account: with several, `o` is what `encode` drops to fit.
+            ro: Some(-1),
             ..Default::default()
         };
         let claude = Payload { wf: Some(999), fc: Some(Palette::default().fable()), ..common.clone() };
@@ -1128,6 +1134,7 @@ mod tests {
             at: Some("Home".into()),
             af: Some(1),
             o: Some(vec![OtherAccount { i: 1, l: "Work".into(), acct: Some("pro".into()), ..Default::default() }]),
+            ro: Some(-1),
         };
         let v: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&pl.to_json()).unwrap();
         // serde_json's Map is sorted without preserve_order; check membership.

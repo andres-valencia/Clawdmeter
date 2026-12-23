@@ -12,6 +12,7 @@
 #include "clawd_still.h"
 #include "icons.h"
 #include "hal/board_caps.h"
+#include "display_geometry.h"
 #include "layout.h"
 #include "ui_text.h"
 #include "pace.h"
@@ -789,6 +790,8 @@ static void init_usage_screen(lv_obj_t* scr) {
 // red (the default palette's amber is its accent) and without the whimsy, alternating with when they were updated.
 static bool status_offline = false;   // the line is in its offline colour
 static int  offline_phase  = -1;      // which of its two texts is up
+static long cloud_shown   = -1;      // the WiFi line's read time on screen (this fork)
+static int8_t problem_shown = ACCT_OK; // which account-problem line is up (this fork)
 #define OFFLINE_ALT_MS 4000           // "Offline" <-> "Last update ..."
 
 // When the numbers on screen were last updated: the wall clock then, if the
@@ -825,7 +828,8 @@ static const char* still_shown = nullptr;   // minimal mode: status word on scre
 
 void ui_init(void) {
     const BoardCaps& caps = board_caps();
-    L = layout_compute({ caps.width, caps.height, caps.round_panel });
+    const DisplayGeometry g = display_geometry();   // the size right now, turned or not
+    L = layout_compute({ g.width, g.height, caps.round_panel });
 
     lv_obj_t* scr = lv_screen_active();
     themed_bg(scr, TH_BG);
@@ -1125,6 +1129,7 @@ void ui_show_account(const UsageData* data) {
     have_last_data = true;
     draw_usage(data);
 }
+static void show_data(const UsageData* data, lv_anim_enable_t anim);
 
 void ui_update(const UsageData* data) {
     if (!data->valid) return;
@@ -1134,7 +1139,12 @@ void ui_update(const UsageData* data) {
     have_last_data = true;
     last_data_ms = lv_tick_get();   // a real usage update just landed
     data_received = true;
+    show_data(data, LV_ANIM_ON);
+}
 
+// Draws `data` onto the meters. Touches no freshness state, so ui_relayout()
+// can replay the last numbers onto freshly built widgets.
+static void show_data(const UsageData* data, lv_anim_enable_t anim) {
     if (data->clock_epoch > 0) {    // daemon supplied wall-clock time → drive the title clock
         if (clock_fmt != data->clock_fmt) clock_last_min = -1;
         clock_base_epoch = data->clock_epoch;
@@ -1199,13 +1209,13 @@ static void draw_usage(const UsageData* data) {
         draw_session_reset(data);
     }
 
-    lv_bar_set_value(bar_session, s_pct, LV_ANIM_ON);
+    lv_bar_set_value(bar_session, s_pct, anim);
 
     if (data->enterprise) {
         // Period box: time % + dynamic pace color + "Resets <date>" label
         lv_label_set_text(lbl_weekly_label, L.pills[3]);
         lv_label_set_text_fmt(lbl_weekly_pct, "%d%%", data->time_pct);
-        lv_bar_set_value(bar_weekly, data->time_pct, LV_ANIM_ON);
+        lv_bar_set_value(bar_weekly, data->time_pct, anim);
         lv_obj_set_style_text_font(lbl_weekly_reset, L.period_font, 0);
         apply_period_colors(data);
     } else if (resets_card) {
@@ -1214,7 +1224,7 @@ static void draw_usage(const UsageData* data) {
         int w_pct = (int)(data->weekly_pct + 0.5f);
         lv_label_set_text(lbl_weekly_label, L.pills[1]);
         lv_label_set_text_fmt(lbl_weekly_pct, "%d%%", w_pct);
-        lv_bar_set_value(bar_weekly, w_pct, LV_ANIM_ON);
+        lv_bar_set_value(bar_weekly, w_pct, anim);
         draw_weekly_reset(data);
     }
     // An account the app has never read (this fork): dashes, not zeros.
@@ -1314,7 +1324,6 @@ void ui_tick_anim(void) {
     // The account on screen can't be read (this fork): why, in red, over its
     // dimmed numbers, connected or not. When it clears, the line in force
     // redraws (status_offline set below makes every branch restyle).
-    static int8_t problem_shown = ACCT_OK;
     if (s_problem && have_last_data) {
         if (problem_shown != s_problem) {
             problem_shown = s_problem;
@@ -1338,14 +1347,13 @@ void ui_tick_anim(void) {
     // No host, but the device reads usage itself: "WiFi" and the time of its
     // last read, in the accent colour, still.
     if (!s_ble_connected && s_cloud_live) {
-        static long shown = -1;
         if (status_offline) {
             status_offline = false;
             lv_obj_set_style_text_color(lbl_anim, theme_color(TH_ACCENT), 0);
-            shown = -1;                // the red line was up: redraw this one
+            cloud_shown = -1;          // the red line was up: redraw this one
         }
-        if (s_cloud_read != shown) {
-            shown = s_cloud_read;
+        if (s_cloud_read != cloud_shown) {
+            cloud_shown = s_cloud_read;
             static char cbuf[32];
             snprintf(cbuf, sizeof(cbuf), "%s WiFi", spinner_frames[1]);
             if (s_cloud_read > 0) {
@@ -1500,7 +1508,11 @@ void ui_update_ble_status(ble_state_t state, const char* name, const char* mac) 
     update_view_state();
 }
 
+// The last battery reading, replayed by ui_relayout().
+static struct { int percent; bool charging, usb; bool set; } last_battery = { -1, false, false, false };
+
 void ui_update_battery(int percent, bool charging, bool usb_power) {
+    last_battery = { percent, charging, usb_power, true };
     if (!battery_img) return;
     int idx;
     if (percent < 0 && usb_power) {
@@ -1522,9 +1534,13 @@ void ui_update_battery(int percent, bool charging, bool usb_power) {
     apply_battery_visibility();
 }
 
+// The alert on the status line, kept so ui_relayout() can put it back.
+static char alert_text[160] = "";
+
 void ui_set_alert_text(const char* message) {
     if (message && message[0]) {
         alert_active = true;
+        if (message != alert_text) snprintf(alert_text, sizeof(alert_text), "%s", message);
         // Minimal mode: nothing moves, so a long message is cut, not scrolled.
         lv_label_set_long_mode(lbl_anim, minimal_mode() ? LV_LABEL_LONG_DOT
                                                         : LV_LABEL_LONG_SCROLL_CIRCULAR);
@@ -1535,9 +1551,60 @@ void ui_set_alert_text(const char* message) {
     }
     if (!alert_active) return;
     alert_active = false;
+    alert_text[0] = '\0';
     lv_label_set_long_mode(lbl_anim, LV_LABEL_LONG_WRAP);
     lv_obj_set_size(lbl_anim, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
     anim_last_ms = 0;          // whimsical line redraws on the next tick
     still_shown = nullptr;
     frozen_shown = nullptr;
+}
+
+// ======== Live relayout (display_geometry.h) ========
+// The panel turned between portrait and landscape: every widget here was
+// placed for the old size, so they are all deleted and built again from a
+// fresh layout_compute(), and what they showed is put back. The corner
+// mascot and the performer are rebuilt with them (ui_init creates both);
+// the director resets its beats and rebuilds the face around this call.
+// Nothing here touches BLE, the data's freshness or the saved settings.
+void ui_relayout(void) {
+    mascot_destroy();
+    performer_destroy();
+    lv_obj_t* scr = lv_screen_active();
+    lv_obj_clean(scr);          // deletes every widget (and their animations)
+    n_themed = 0;
+    // Built only on some paths: null them so nothing reaches a deleted widget.
+    battery_img = nullptr;
+    logo_img = nullptr;
+    panel_session = panel_weekly = nullptr;
+    lbl_session_pct_sym = lbl_spending_desc = lbl_spending_status = nullptr;
+    tick_session = tick_weekly = nullptr;
+    resets_group = nullptr;
+    fable_session = fable_weekly = FableOverlay{};
+    for (lv_obj_t*& l : pair_lines) l = nullptr;
+    usage_group = pair_group = nullptr;
+    view_state = -1;
+    still_shown = nullptr;
+    frozen_shown = nullptr;
+    clock_last_min = -1;        // the clock title is written again on the next tick
+    // This fork's status lines (Offline, WiFi, an account's problem): the new
+    // label starts in the accent colour, empty, so each redraws.
+    status_offline = false;
+    offline_phase = -1;
+    cloud_shown = -1;
+    problem_shown = ACCT_OK;
+
+    ui_init();
+    // The new widgets have no size until LVGL lays them out, and show_data
+    // places the pace marker, the Fable strip and the resets pill from
+    // their widths and x: lay out now, as a normal ui_update finds it.
+    lv_obj_update_layout(lv_screen_active());
+
+    if (have_last_data) show_data(&last_data, LV_ANIM_OFF);
+    apply_title_font();
+    if (last_battery.set) ui_update_battery(last_battery.percent, last_battery.charging, last_battery.usb);
+    if (alert_active) {
+        alert_active = false;
+        ui_set_alert_text(alert_text);
+    }
+    update_view_state();
 }

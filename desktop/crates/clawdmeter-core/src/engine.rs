@@ -11,7 +11,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use crate::attention::{Alert, AttentionState};
 use crate::backoff::SavedBlock;
 use crate::cadence::{heartbeat_due, AccountClock, Cadence, PollReason, Scheduler};
-use crate::config::{ButtonAction, ClockMode, DisplaySleep, Palette, QuietHours, ResetTime, Settings};
+use crate::config::{ButtonAction, ClockMode, DisplaySleep, Palette, QuietHours, ResetTime, Rotation, Settings};
 use crate::events::{Activity, HookEvent, Signal};
 use crate::payload::{clock_fields, quiet_countdown, OtherAccount, Payload};
 use crate::platform::Appearance;
@@ -232,6 +232,8 @@ pub struct Engine {
     sent_k: Option<[u32; 3]>,
     /// Last `th` sent.
     sent_th: Option<Palette>,
+    /// The rotation the device last got (`ro`).
+    sent_ro: Option<i8>,
     /// The OS's light/dark mode, which picks System's or Solarized's palette.
     appearance: Appearance,
     /// The clock's hour format the device last got (`tf`; 0 = no clock).
@@ -318,6 +320,7 @@ impl Engine {
             sent_quiet: None,
             sent_k: None,
             sent_th: None,
+            sent_ro: None,
             appearance: Appearance::default(),
             sent_tf: None,
             sent_clock_on: None,
@@ -515,6 +518,7 @@ impl Engine {
         self.sent_quiet = None;
         self.sent_k = None;
         self.sent_th = None;
+        self.sent_ro = None;
         self.sent_tf = None;
         self.sent_problems = None;
         self.sent_clock_on = None;
@@ -1012,6 +1016,9 @@ impl Engine {
         let quiet = self.quiet_hours();
         let k = self.settings.buttons.map(ButtonAction::code);
         let th = self.colors();
+        // Only a chosen orientation goes out: without one the board keeps its
+        // own (a CYD left in landscape stays there).
+        let ro = self.settings.rotation.map(Rotation::code);
         let clock = clock_fields(self.settings.clock, utc(now), host.utc_offset_secs, host.prefers_12h);
         // With the title clock off, the reset lines still need the time to
         // say when a reset falls: `lt`, in this computer's hour format.
@@ -1030,6 +1037,7 @@ impl Engine {
             || self.sent_quiet != quiet
             || self.sent_k != Some(k)
             || self.sent_th != Some(th)
+            || (ro.is_some() && self.sent_ro != ro)
             || self.sent_tf != Some(tf)
             || self.sent_clock_on != Some(clock.is_some());
         // This fork: an account that can't be read, or is readable again,
@@ -1107,6 +1115,7 @@ impl Engine {
             }
             [p.k1, p.k2, p.k3] = k.map(Some);
             p.th = Some(th);
+            p.ro = ro;
             // The Fable overlay's colour goes with Claude's numbers only; the
             // device keeps the last one, and the Codex screen draws no strip.
             if p.pv.is_none() {
@@ -1221,6 +1230,9 @@ impl Engine {
         }
         if let Some(th) = w.payload.th {
             self.sent_th = Some(th);
+        }
+        if let Some(ro) = w.payload.ro {
+            self.sent_ro = Some(ro);
         }
         // Every data payload carries the clock (no `tf` means it's off).
         if w.kind != WriteKind::NoData {
@@ -2193,6 +2205,22 @@ mod tests {
         assert_eq!(write(&mut e, T0).unwrap().payload.qs, Some(847));
         let hb = write(&mut e, T0 + 60).unwrap();
         assert_eq!((hb.kind, hb.payload.qs, hb.payload.qe), (WriteKind::Heartbeat, Some(846), Some(1326)));
+    }
+
+    #[test]
+    fn rotation_goes_out_only_once_chosen() {
+        let mut e = Engine::new(settings(""));
+        e.on_poll_results(T0, vec![(PathBuf::from("/h/.claude"), Ok(reading(15)))]);
+        assert_eq!(write(&mut e, T0).unwrap().payload.ro, None, "no choice: the board keeps its own");
+        assert!(write(&mut e, T0 + 1).is_none(), "nothing new");
+        e.update_settings(settings("rotation = 2\n"));
+        let w = write(&mut e, T0 + 2).expect("a new choice is sent right away");
+        assert_eq!((w.kind, w.payload.ro), (WriteKind::Event, Some(2)));
+        assert!(write(&mut e, T0 + 3).is_none());
+        e.on_connected();
+        assert_eq!(write(&mut e, T0 + 4).unwrap().payload.ro, Some(2), "resent on a reconnect");
+        e.update_settings(settings("rotation = auto\n"));
+        assert_eq!(write(&mut e, T0 + 5).unwrap().payload.ro, Some(-1));
     }
 
     #[test]

@@ -13,6 +13,8 @@
 //                    buttons do (button_action.h)
 //   palette          `th`  the UI colours (theme_palette.h)
 //   Fable colour     `fc`  the Fable overlay in the weekly bar (fable.h)
+//   rotation         `ro`  -1 = auto (BoardCaps::orient_auto), 0..3 = fixed quarter
+//                    turns CW (BoardCaps::orient_turns); loaded by rotation_init()
 #include <stdint.h>
 #include "theme_palette.h"
 #include "display_sleep.h"
@@ -44,3 +46,16 @@ void fable_color_set(uint32_t rgb);           // repaint live; saved only when i
 // reboots. -1 = none chosen: the device shows whichever the app does.
 int  account_view_load(void);
 void account_view_save(int idx);
+// Display rotation (`ro`). -1 = auto (BoardCaps::orient_auto: the IMU, or a
+// button), 0..3 = fixed quarter turns clockwise from upright, only those in
+// BoardCaps::orient_turns. Boards that rotate read display_rotation_quadrant()
+// instead of imu_hal_rotation_quadrant(), and their flush and touch paths go
+// through rotation_transition.h, so picture, touch and the LVGL size agree.
+#define ROTATION_AUTO (-1)
+void    rotation_init(void);                 // setup(), before the display: NVS or the board's default
+bool    rotation_set(int8_t ro);             // false (and unchanged) if this board can't show it;
+                                             // saved only when it changes; applied live
+int8_t  rotation_get(void);
+uint8_t display_rotation_quadrant(void);     // 0..3, the board's quadrant: the IMU's on auto,
+                                             // else imu_hal_fixed_quadrant(ro)
+uint8_t display_turn_of_quadrant(uint8_t q); // the turn from upright a quadrant shows

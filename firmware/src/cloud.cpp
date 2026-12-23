@@ -475,6 +475,7 @@ bool cloud_take_update(UsageData* out, int prefer) {
     d.screensaver = -1;
     d.tap_face = -1;
     d.display_sleep = -1;
+    d.rotation = -2;      // absent: keep the app's
     d.btn_primary = d.btn_secondary = d.btn_pwr = -1;
     const int n = count > 0 ? count : 1;
     d.acct_count = (int8_t)(n > 127 ? 127 : n);
