@@ -101,6 +101,7 @@ bool accounts_apply_view(UsageData* d) {
     memcpy(d->reset_date, a->reset_date, sizeof(d->reset_date));
     d->acct_problem = a->problem;
     d->acct_no_numbers = a->no_numbers;
+    d->fable_pct = -1;   // `wf` is the app's account's; `o` carries none
     // Kept numbers, not a poll of this account: out of the rate math and the
     // reset detector (signals.cpp), like any replay.
     d->replay = true;

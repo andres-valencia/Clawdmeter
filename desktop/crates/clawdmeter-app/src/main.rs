@@ -28,10 +28,12 @@ OPTIONS:
     --daemon          Run headless: poll usage, follow hooks, send updates over Bluetooth LE
     --window [PAGE]   Open the app window on a page: overview (default), device,
                       flash, accounts, hooks, settings or setup
-      [--manifest P]  flash page: use a local release manifest.json instead of GitHub
+      [--manifest P]  flash page: use a local release manifest-v3.json instead of GitHub
     --once            Poll /usage for every account once, print the payload, exit (no BLE)
     --ports           List attached Espressif USB ports
     --info PORT       Ask the firmware on PORT for its env/version
+    screenshot [OUT]  Save the board's screen as a PNG (default screenshot.png),
+                      over Bluetooth through the running app
     hook MODE [event] Claude Code hook (MODE: alert, clear or event); reads the
                       hook JSON on stdin, prints nothing, always exits 0
     -V, --version
@@ -92,6 +94,7 @@ fn main() {
             }
         }
         "--once" => daemon::once(&paths),
+        "screenshot" => clawdmeter_app::screenshot::run(&paths, args.get(1).map(String::as_str)),
         "--ports" => {
             for p in clawdmeter_flash::device::list_ports() {
                 println!("{}  {:04x}:{:04x}  {}", p.path, p.vid, p.pid, p.serial_number.unwrap_or_default());

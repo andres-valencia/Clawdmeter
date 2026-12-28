@@ -7,7 +7,7 @@ name: Fork build
 # claude-* ones) stay in the tree unchanged so merges from upstream stay
 # clean, and are left disabled in this fork's settings.
 #
-# The firmware isn't built here: `pio run -d firmware -e waveshare_amoled_216`
+# The firmware isn't built here: `pio run -d firmware -e shared_esp32s3`
 # and tools/ci/merge_firmware.py run locally (WSL). The app can't be built
 # there, since GPUI's Windows backend needs the Windows shader compiler.
 #
@@ -24,7 +24,7 @@ on:
       version:
         description: Version the app reports (no leading v)
         required: true
-        default: 2.9.1-wifi.17
+        default: 3.0.0-wifi.18
 
 permissions:
   contents: read
@@ -35,7 +35,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CLAWDMETER_VERSION: ${{ inputs.version || '2.9.1-wifi.17' }}
+  CLAWDMETER_VERSION: ${{ inputs.version || '3.0.0-wifi.18' }}
 
 jobs:
   windows:

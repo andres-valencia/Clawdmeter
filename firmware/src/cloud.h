@@ -11,8 +11,9 @@
 // through the same path as the app's (accounts.h, signals.h, ui.h). When
 // the link is back, WiFi goes off.
 //
-// Compiled in only on boards built with -DCLAWD_CLOUD_POLL; elsewhere these
-// are no-ops and the device behaves as without this feature.
+// Compiled in with -DCLAWD_CLOUD_POLL (the S3 application) and enabled on the
+// AMOLED-2.16 preset only; elsewhere these do nothing and the device behaves
+// as without this feature.
 
 void cloud_init(void);                    // load the saved network and tokens
 void cloud_on_auth(const char* json);     // an AUTH write from the app

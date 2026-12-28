@@ -31,6 +31,7 @@ void cloud_poll_now(void) {}
 #include "cloud_json.h"
 #include "cloud_sched.h"
 #include "build_info.h"
+#include "hal/console.h"
 
 #define USAGE_URL       "https://api.anthropic.com/api/oauth/usage"
 #define OAUTH_BETA      "oauth-2025-04-20"
@@ -52,6 +53,11 @@ struct Acct {
     long        read_at;               // unix seconds of the read
     int         last_status;           // last HTTP status (-1 = no answer), for `cloud`
 };
+
+// The S3 presets share one application; only this board has been tried with
+// WiFi next to Bluetooth. Elsewhere nothing is loaded or accepted, so the
+// rest stays idle.
+static bool supported(void) { return strcmp(CLAWD_ENV, "waveshare_amoled_216") == 0; }
 
 static Acct      accts[CLOUD_ACCTS];
 static int       count = 0;           // accounts the app has (`n`)
@@ -177,7 +183,7 @@ static void forget_token(int i, const char* why) {
     accts[i].expires = 0;
     save_account(i);
     cloud_sched_drop(&sched, i);
-    Serial.printf("cloud: account %d token dropped (%s)\n", i, why);
+    device_console().printf("cloud: account %d token dropped (%s)\n", i, why);
 }
 
 static long utc_now(void) {
@@ -186,6 +192,7 @@ static long utc_now(void) {
 }
 
 void cloud_init(void) {
+    if (!supported()) return;
     cloud_sched_clear(&sched);
     memset(accts, 0, sizeof(accts));
     // At boot the computer hasn't connected yet: read right away rather than
@@ -219,13 +226,14 @@ void cloud_init(void) {
     req_q = xQueueCreate(1, sizeof(Req));
     res_q = xQueueCreate(1, sizeof(Res));
     xTaskCreatePinnedToCore(http_task, "cloud_http", 12288, nullptr, 1, nullptr, 0);
-    Serial.printf("cloud: %s, %d saved token(s)\n", ssid[0] ? "WiFi network saved" : "no WiFi network", tokens);
+    device_console().printf("cloud: %s, %d saved token(s)\n", ssid[0] ? "WiFi network saved" : "no WiFi network", tokens);
 }
 
 void cloud_on_auth(const char* json) {
+    if (!supported()) return;
     JsonDocument msg;
     if (deserializeJson(msg, json)) {
-        Serial.println("cloud: unreadable AUTH write");
+        device_console().println("cloud: unreadable AUTH write");
         return;
     }
     if (msg["wifi"].is<JsonObject>()) {
@@ -235,14 +243,14 @@ void cloud_on_auth(const char* json) {
             snprintf(ssid, sizeof(ssid), "%s", s);
             snprintf(password, sizeof(password), "%s", pw);
             save_wifi();
-            Serial.printf("cloud: WiFi network set (%s)\n", ssid[0] ? ssid : "none");
+            device_console().printf("cloud: WiFi network set (%s)\n", ssid[0] ? ssid : "none");
         }
         return;
     }
     const int i = msg["i"] | -1;
     const char* tk = msg["tk"] | "";
     if (i < 0 || i >= CLOUD_ACCTS || !tk[0] || strlen(tk) > TOKEN_MAX) {
-        Serial.println("cloud: AUTH write without a usable account token");
+        device_console().println("cloud: AUTH write without a usable account token");
         return;
     }
     const int n = msg["n"] | count;
@@ -263,7 +271,7 @@ void cloud_on_auth(const char* json) {
         snprintf(a.label, sizeof(a.label), "%s", l);
         save_account(i);
         cloud_sched_token(&sched, i, x);
-        Serial.printf("cloud: account %d (%s) token saved, expires %ld\n", i, a.label, x);
+        device_console().printf("cloud: account %d (%s) token saved, expires %ld\n", i, a.label, x);
     }
 }
 
@@ -272,7 +280,7 @@ static void wifi_off(void) {
     WiFi.disconnect(true, false);
     WiFi.mode(WIFI_OFF);
     wifi_state = WIFI_IDLE;
-    Serial.println("cloud: WiFi off");
+    device_console().println("cloud: WiFi off");
 }
 
 static void handle_result(const Res& r, uint32_t now_ms) {
@@ -301,8 +309,8 @@ static void handle_result(const Res& r, uint32_t now_ms) {
     } else if (r.status == 401 || r.status == 403) {
         how = CLOUD_REFUSED;
     }
-    if (r.status == 429) Serial.printf("cloud: account %d retry-after %ld s\n", r.idx, r.retry_after);
-    Serial.printf("cloud: account %d read -> HTTP %d (%s)\n", r.idx, r.status,
+    if (r.status == 429) device_console().printf("cloud: account %d retry-after %ld s\n", r.idx, r.retry_after);
+    device_console().printf("cloud: account %d read -> HTTP %d (%s)\n", r.idx, r.status,
                   how == CLOUD_OK ? "ok" : how == CLOUD_THROTTLED ? "paused" : how == CLOUD_REFUSED ? "refused" : "failed");
     cloud_sched_result(&sched, r.idx, how, r.retry_after, now_ms);
     if (how == CLOUD_REFUSED) forget_token(r.idx, "refused");
@@ -345,7 +353,7 @@ void cloud_tick(bool ble_connected, int prefer) {
     case WIFI_IDLE:
         if ((int32_t)(now_ms - wifi_retry_ms) < 0) return;
         if (!WiFi.mode(WIFI_STA)) {
-            Serial.printf("cloud: WiFi didn't start (internal heap free %u); retrying in %lu s\n",
+            device_console().printf("cloud: WiFi didn't start (internal heap free %u); retrying in %lu s\n",
                           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                           WIFI_RETRY_MS / 1000UL);
             WiFi.mode(WIFI_OFF);
@@ -357,14 +365,14 @@ void cloud_tick(bool ble_connected, int prefer) {
         wifi_since_ms = now_ms;
         wifi_begin_ms = now_ms;
         wifi_rejoins = 0;
-        Serial.printf("cloud: joining %s (internal heap free %u)\n", ssid,
+        device_console().printf("cloud: joining %s (internal heap free %u)\n", ssid,
                       (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         return;
     case WIFI_JOINING:
         if (WiFi.status() == WL_CONNECTED) {
             wifi_state = WIFI_UP;
             up_since_ms = now_ms;
-            Serial.printf("cloud: WiFi up (%s)\n", WiFi.localIP().toString().c_str());
+            device_console().printf("cloud: WiFi up (%s)\n", WiFi.localIP().toString().c_str());
             // Every join restarts the time sync: a first try that failed
             // (no DNS yet, say) would otherwise back off for a long while.
             configTime(0, 0, "pool.ntp.org", "time.google.com", "time.cloudflare.com");
@@ -374,11 +382,11 @@ void cloud_tick(bool ble_connected, int prefer) {
             // after power-up): ask again now rather than wait out the timeout.
             wifi_rejoins++;
             wifi_begin_ms = now_ms;
-            Serial.printf("cloud: WiFi join failed; trying again (%d)\n", wifi_rejoins);
+            device_console().printf("cloud: WiFi join failed; trying again (%d)\n", wifi_rejoins);
             WiFi.disconnect(false, false);
             WiFi.begin(ssid, password);
         } else if (now_ms - wifi_since_ms >= WIFI_JOIN_MS) {
-            Serial.printf("cloud: WiFi join timed out (status %d); retrying in %lu s\n", (int)WiFi.status(),
+            device_console().printf("cloud: WiFi join timed out (status %d); retrying in %lu s\n", (int)WiFi.status(),
                           WIFI_RETRY_MS / 1000UL);
             wifi_off();
             wifi_retry_ms = now_ms + WIFI_RETRY_MS;
@@ -386,14 +394,14 @@ void cloud_tick(bool ble_connected, int prefer) {
         return;
     case WIFI_UP:
         if (WiFi.status() != WL_CONNECTED) {
-            Serial.println("cloud: WiFi lost");
+            device_console().println("cloud: WiFi lost");
             wifi_off();
             wifi_retry_ms = now_ms + WIFI_RETRY_MS;
             return;
         }
         // No time from NTP: reads need it (TLS, the countdowns). Start over.
         if (!now && !in_flight && now_ms - up_since_ms >= CLOCK_WAIT_MS) {
-            Serial.println("cloud: no time from NTP after 30 s on WiFi; starting over");
+            device_console().println("cloud: no time from NTP after 30 s on WiFi; starting over");
             wifi_off();
             wifi_retry_ms = now_ms + 2000UL;
             return;
@@ -501,20 +509,20 @@ bool cloud_take_update(UsageData* out, int prefer) {
 
 void cloud_print_status(void) {
     const long now = utc_now();
-    Serial.printf("{\"cloud\":{\"wifi\":\"%s\",\"network\":%s,\"state\":\"%s\",\"clock\":%s,\"live\":%s,\"accounts\":[",
+    device_console().printf("{\"cloud\":{\"wifi\":\"%s\",\"network\":%s,\"state\":\"%s\",\"clock\":%s,\"live\":%s,\"accounts\":[",
                   ssid, ssid[0] ? "true" : "false",
                   wifi_state == WIFI_UP ? "up" : wifi_state == WIFI_JOINING ? "joining" : "off",
                   now ? "true" : "false", cloud_live() ? "true" : "false");
     bool first = true;
     for (int i = 0; i < CLOUD_ACCTS; i++) {
         if (!accts[i].token[0] && !accts[i].has_reading) continue;
-        Serial.printf("%s{\"i\":%d,\"l\":\"%s\",\"token\":%s,\"expires_in\":%ld,\"read_age\":%ld,\"http\":%d}",
+        device_console().printf("%s{\"i\":%d,\"l\":\"%s\",\"token\":%s,\"expires_in\":%ld,\"read_age\":%ld,\"http\":%d}",
                       first ? "" : ",", i, accts[i].label, accts[i].token[0] ? "true" : "false",
                       now && accts[i].expires ? accts[i].expires - now : -1L,
                       now && accts[i].has_reading ? now - accts[i].read_at : -1L, accts[i].last_status);
         first = false;
     }
-    Serial.printf("],\"heap\":{\"internal_free\":%u,\"internal_largest\":%u,\"psram_free\":%u}}}\n",
+    device_console().printf("],\"heap\":{\"internal_free\":%u,\"internal_largest\":%u,\"psram_free\":%u}}}\n",
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
@@ -524,7 +532,7 @@ void cloud_poll_now(void) {
     cloud_sched_away(&sched);
     force_until_ms = millis() + 5UL * 60UL * 1000UL;
     if (!force_until_ms) force_until_ms = 1;
-    Serial.println("cloud: every account due; reading for 5 minutes even with the app connected");
+    device_console().println("cloud: every account due; reading for 5 minutes even with the app connected");
 }
 
 #endif

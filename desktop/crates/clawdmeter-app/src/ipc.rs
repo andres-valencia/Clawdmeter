@@ -25,7 +25,7 @@ use clawdmeter_core::Paths;
 use serde::{Deserialize, Serialize};
 
 use crate::art::TrayState;
-use crate::daemon::{FirmwareRequest, FirmwareUpdate, LinkState, Status};
+use crate::daemon::{FirmwareRequest, FirmwareUpdate, LinkState, ShotState, ShotStatus, Status};
 
 /// `DATA_FRESH_MS` in the firmware: no write for this long reads as stale.
 pub const DATA_FRESH_SECS: i64 = 90;
@@ -65,6 +65,37 @@ pub fn load_firmware_request(paths: &Paths) -> Option<FirmwareRequest> {
     serde_json::from_slice(&fs::read(firmware_request_file(paths)).ok()?).ok()
 }
 
+/// A screenshot request's outcome, for `clawdmeter screenshot`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShotSnapshot {
+    /// The request it belongs to.
+    pub id: u64,
+    /// `taking` | `done` | `failed`.
+    pub state: String,
+    /// The picture's size (`done`).
+    #[serde(default)]
+    pub width: u16,
+    /// Its height.
+    #[serde(default)]
+    pub height: u16,
+    /// What went wrong (`failed`).
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl ShotSnapshot {
+    fn from_status(s: &ShotStatus) -> Self {
+        let base = ShotSnapshot { id: s.id, ..Default::default() };
+        match &s.state {
+            ShotState::Taking => ShotSnapshot { state: "taking".into(), ..base },
+            ShotState::Done { width, height } => {
+                ShotSnapshot { state: "done".into(), width: *width, height: *height, ..base }
+            }
+            ShotState::Failed(e) => ShotSnapshot { state: "failed".into(), error: Some(e.clone()), ..base },
+        }
+    }
+}
+
 /// A firmware update over Bluetooth, for the window.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSnapshot {
@@ -85,8 +116,7 @@ pub struct UpdateSnapshot {
     /// What went wrong (`failed`).
     #[serde(default)]
     pub error: Option<String>,
-    /// The board ran `version` before too (`restarting`, `done`): a `done`
-    /// says only that it runs it, not that the new copy was kept.
+    /// The board ran `version` before too (`restarting`, `done`).
     #[serde(default)]
     pub reinstall: bool,
 }
@@ -258,6 +288,9 @@ pub struct StatusSnapshot {
     /// The connected board's firmware version, from INFO.
     #[serde(default)]
     pub device_ver: Option<String>,
+    /// The connected board's revision from INFO. Custom boards encode their display profile here.
+    #[serde(default)]
+    pub device_rev: Option<String>,
     /// The connected board takes firmware updates over Bluetooth (`None`:
     /// unknown, as for `device_env`).
     #[serde(default)]
@@ -270,6 +303,10 @@ pub struct StatusSnapshot {
     /// A firmware update over Bluetooth, running or just finished.
     #[serde(default)]
     pub firmware_update: Option<UpdateSnapshot>,
+    /// Screenshot requests (`clawdmeter screenshot`), running or finished in
+    /// the last minute.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<ShotSnapshot>,
 }
 
 impl StatusSnapshot {
@@ -343,9 +380,11 @@ impl StatusSnapshot {
             resets_expiries: resets.map(|c| c.expiries.iter().map(|t| t.timestamp()).collect()).unwrap_or_default(),
             device_env: s.device.as_ref().map(|d| d.env.clone()),
             device_ver: s.device.as_ref().map(|d| d.ver.clone()),
+            device_rev: s.device.as_ref().filter(|d| !d.rev.is_empty()).map(|d| d.rev.clone()),
             device_ota: s.device.as_ref().map(clawdmeter_ble::DeviceInfo::can_update),
             device_ota_slot: s.device.as_ref().map(|d| d.ota_slot),
             firmware_update: s.firmware_update.as_ref().map(|u| UpdateSnapshot::from_update(s.firmware_update_id, u)),
+            screenshots: s.screenshots.iter().map(ShotSnapshot::from_status).collect(),
         }
     }
 
@@ -362,6 +401,17 @@ impl StatusSnapshot {
     /// spend-capped one's (no weekly bar).
     pub fn shown_fable(&self) -> Option<u32> {
         self.fable_pct.filter(|_| !self.codex && !self.spend)
+    }
+
+    /// Fable's own number beside the Weekly meter, "Fable 40%": on the
+    /// Overview and the macOS tray panel at the right of its reset line, in
+    /// the Linux/Windows Weekly row, in the tray icon's tooltip and, with
+    /// `menu_bar_usage`, in the menu bar. The strip's rule
+    /// ([`Self::shown_fable`]), beside a weekly reading only, and at 0 %
+    /// too, where the strip has nothing to draw.
+    pub fn fable_label(&self) -> Option<String> {
+        self.week_pct?;
+        self.shown_fable().map(|p| format!("Fable {p}%"))
     }
 
     /// Seconds since the numbers were read.
@@ -392,10 +442,15 @@ impl StatusSnapshot {
 
     /// An update is available for the device.
     pub fn update_available(&self) -> Option<&str> {
+        self.update_for(self.device_firmware.as_deref())
+    }
+
+    /// Compare against the selected board, which may be on USB while another is paired.
+    pub(crate) fn update_for(&self, installed: Option<&str>) -> Option<&str> {
         let latest = self.latest_firmware.as_deref()?;
         use clawdmeter_flash::release;
         release::check_firmware(release::installer_version(), latest).ok()?;
-        match self.device_firmware.as_deref() {
+        match installed {
             // Local builds report `dev` (CLAWD_VERSION's default): not a
             // release, so nothing to compare against.
             Some(have) if !have.trim_start_matches(['v', 'V']).starts_with(|c: char| c.is_ascii_digit()) => None,
@@ -467,6 +522,12 @@ pub enum AppCommand {
     FirmwareUpdate,
     /// Stop that update.
     CancelFirmwareUpdate,
+    /// Take a screenshot of the board over Bluetooth into
+    /// [`shot_file`]; the outcome shows in the status under `id`.
+    Screenshot {
+        /// Tells the outcome apart from other requests'.
+        id: u64,
+    },
     /// Stop the daemon and exit.
     Quit,
 }
@@ -483,6 +544,7 @@ impl AppCommand {
             AppCommand::SettingsChanged => "settings-changed".into(),
             AppCommand::FirmwareUpdate => "firmware-update".into(),
             AppCommand::CancelFirmwareUpdate => "cancel-firmware-update".into(),
+            AppCommand::Screenshot { id } => format!("screenshot {id}"),
             AppCommand::Quit => "quit".into(),
         }
     }
@@ -496,6 +558,8 @@ impl AppCommand {
             ("forget", None) => AppCommand::Forget,
             ("open", Some(w)) if crate::Page::parse(w).is_some() => AppCommand::Open(w.to_owned()),
             ("check-update", None) => AppCommand::CheckUpdate,
+            // Nothing after the id: a path there is a form no app reads.
+            ("screenshot", Some(id)) if it.clone().next().is_none() => AppCommand::Screenshot { id: id.parse().ok()? },
             ("settings-changed", None) => AppCommand::SettingsChanged,
             ("firmware-update", None) => AppCommand::FirmwareUpdate,
             ("cancel-firmware-update", None) => AppCommand::CancelFirmwareUpdate,
@@ -526,6 +590,15 @@ pub fn take_commands(paths: &Paths) -> Vec<AppCommand> {
     let text = fs::read_to_string(&taking).unwrap_or_default();
     let _ = fs::remove_file(&taking);
     text.lines().filter_map(AppCommand::decode).collect()
+}
+
+/// `<state>/screenshot-<id>.png`: where the tray saves the screenshot
+/// `clawdmeter screenshot` asked for under `id`, for the command to move
+/// where it's wanted. The tray writes only into its own state dir, so the
+/// command's path never has to cross the queue, and macOS never asks the app
+/// for a protected folder.
+pub fn shot_file(paths: &Paths, id: u64) -> PathBuf {
+    paths.state_dir.join(format!("screenshot-{id}.png"))
 }
 
 /// `<state>/app.lock`: held for the life of the process that runs the daemon.
@@ -596,7 +669,7 @@ pub fn window_open_elsewhere(paths: &Paths) -> bool {
 /// What the device last told us about its firmware.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirmwareRecord {
-    /// PlatformIO env.
+    /// Stable board preset ID reported as `env`.
     pub env: String,
     /// Version.
     pub ver: String,
@@ -746,6 +819,18 @@ mod tests {
         // the snapshot carries.
         assert_eq!(StatusSnapshot { codex: true, ..snap.clone() }.shown_fable(), None);
         assert_eq!(StatusSnapshot { spend: true, ..snap.clone() }.shown_fable(), None);
+        // Its number goes where the strip goes, a real 0 % included (no
+        // strip there), and only beside a weekly reading.
+        assert_eq!(snap.fable_label().as_deref(), Some("Fable 40%"));
+        assert_eq!(StatusSnapshot { fable_pct: Some(0), ..snap.clone() }.fable_label().as_deref(), Some("Fable 0%"));
+        assert_eq!(
+            StatusSnapshot { fable_pct: Some(104), ..snap.clone() }.fable_label().as_deref(),
+            Some("Fable 104%")
+        );
+        assert_eq!(StatusSnapshot { fable_pct: None, ..snap.clone() }.fable_label(), None, "unknown is never 0 %");
+        assert_eq!(StatusSnapshot { week_pct: None, ..snap.clone() }.fable_label(), None);
+        assert_eq!(StatusSnapshot { codex: true, ..snap.clone() }.fable_label(), None);
+        assert_eq!(StatusSnapshot { spend: true, ..snap.clone() }.fable_label(), None);
         // A status file from before the field reads as unknown.
         let mut old = serde_json::to_value(&snap).unwrap();
         old.as_object_mut().unwrap().remove("fable_pct");
@@ -770,6 +855,43 @@ mod tests {
         let mut old = serde_json::to_value(&snap).unwrap();
         old.as_object_mut().unwrap().remove("no_session_limit");
         assert!(!serde_json::from_value::<StatusSnapshot>(old).unwrap().no_session_limit);
+    }
+
+    #[test]
+    fn screenshot_outcomes_reach_the_status_file() {
+        use crate::daemon::{ShotState, ShotStatus};
+        let mut s = status(connected(), true, None);
+        let snap = StatusSnapshot::from_status(&s, 1000);
+        assert!(snap.screenshots.is_empty());
+        assert!(!String::from_utf8(serde_json::to_vec(&snap).unwrap()).unwrap().contains("screenshots"));
+        s.screenshots = vec![
+            ShotStatus { id: 1, state: ShotState::Done { width: 480, height: 368 }, at: 990 },
+            ShotStatus { id: 2, state: ShotState::Failed("nope".into()), at: 995 },
+            ShotStatus { id: 3, state: ShotState::Taking, at: 999 },
+        ];
+        let snap = StatusSnapshot::from_status(&s, 1000);
+        let got: Vec<_> =
+            snap.screenshots.iter().map(|x| (x.id, x.state.as_str(), x.width, x.height, x.error.as_deref())).collect();
+        assert_eq!(
+            got,
+            vec![(1, "done", 480, 368, None), (2, "failed", 0, 0, Some("nope")), (3, "taking", 0, 0, None)]
+        );
+        let back: StatusSnapshot = serde_json::from_slice(&serde_json::to_vec(&snap).unwrap()).unwrap();
+        assert_eq!(back, snap);
+    }
+
+    #[test]
+    fn bluetooth_revision_reaches_the_device_page() {
+        let mut s = status(connected(), true, None);
+        s.device =
+            clawdmeter_ble::DeviceInfo::parse(br#"{"env":"diy_esp32","ver":"dev","rev":"spi1-000612170f020420ab"}"#);
+        let snap = StatusSnapshot::from_status(&s, 1000);
+        assert_eq!(snap.device_rev.as_deref(), Some("spi1-000612170f020420ab"));
+
+        // Older trays did not include the revision.
+        let mut old = serde_json::to_value(&snap).unwrap();
+        old.as_object_mut().unwrap().remove("device_rev");
+        assert_eq!(serde_json::from_value::<StatusSnapshot>(old).unwrap().device_rev, None);
     }
 
     #[test]
@@ -801,6 +923,7 @@ mod tests {
         let paths = Paths::under(&dir);
         assert_eq!(load_firmware_request(&paths), None);
         let req = FirmwareRequest {
+            device_key: "AA".into(),
             image: dir.join("a b/fw.bin"),
             env: "waveshare_amoled_216".into(),
             version: "v1.10.0".into(),
@@ -823,6 +946,7 @@ mod tests {
             AppCommand::SettingsChanged,
             AppCommand::FirmwareUpdate,
             AppCommand::CancelFirmwareUpdate,
+            AppCommand::Screenshot { id: 7 },
             AppCommand::Quit,
         ];
         for c in &cmds {
@@ -831,6 +955,8 @@ mod tests {
         }
         assert_eq!(AppCommand::decode("open nowhere"), None);
         assert_eq!(AppCommand::decode("rm -rf"), None);
+        assert_eq!(AppCommand::decode("screenshot 7 /tmp/a.png"), None);
+        assert_eq!(AppCommand::decode("screenshot seven"), None);
         assert_eq!(take_commands(&paths), cmds.to_vec());
         assert!(take_commands(&paths).is_empty());
         let _ = fs::remove_dir_all(dir);
@@ -872,16 +998,20 @@ mod tests {
 
     #[test]
     fn update_available_needs_a_known_device_version() {
-        let mut s = StatusSnapshot { latest_firmware: Some("v2.9.0".into()), ..Default::default() };
+        let mut s = StatusSnapshot { latest_firmware: Some("v3.0.0".into()), ..Default::default() };
         assert_eq!(s.update_available(), None);
         s.device_firmware = Some("2.8.2".into());
-        assert_eq!(s.update_available(), Some("v2.9.0"));
-        s.device_firmware = Some("2.9.0".into());
+        assert_eq!(s.update_available(), Some("v3.0.0"));
+        s.device_firmware = Some("3.0.0".into());
         assert_eq!(s.update_available(), None);
-        s.latest_firmware = Some("v3.0.0".into());
+        assert_eq!(s.update_for(Some("2.9.1")), Some("v3.0.0"));
+        s.latest_firmware = Some("v4.0.0".into());
         assert_eq!(s.update_available(), None, "only the desktop update is available");
-        assert_eq!(s.app_update("2.9.0").as_deref(), Some("v3.0.0"));
-        s.latest_firmware = Some("v2.9.0".into());
+        assert_eq!(s.update_for(Some("2.9.1")), None, "the selected USB board also needs a compatible app");
+        assert_eq!(s.app_update("3.0.0").as_deref(), Some("v4.0.0"));
+        s.latest_firmware = Some("v2.9.1".into());
+        assert_eq!(s.update_for(Some("2.8.0")), None, "ignore a cached legacy catalog");
+        s.latest_firmware = Some("v3.0.0".into());
         s.device_firmware = Some("dev".into());
         assert_eq!(s.update_available(), None, "a local build is not offered a release");
     }
