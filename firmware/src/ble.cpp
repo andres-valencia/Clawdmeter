@@ -156,9 +156,14 @@ static volatile uint16_t param_fix_latency = 0;                // the central's 
 static char rx_buf[BLE_BUF_SIZE];
 static char parse_buf[BLE_BUF_SIZE];
 // AUTH writes (account tokens, the WiFi network: cloud.h), the same way.
-static char auth_buf[BLE_BUF_SIZE];
+// AUTH writes wait their turn: on connect the app sends the WiFi network and
+// every account's token back to back, and counts each as delivered, so one
+// must never replace another the loop hasn't taken yet.
+#define AUTH_SLOTS 7   // the network and CLOUD_ACCTS (6) tokens
+static char auth_q[AUTH_SLOTS][BLE_BUF_SIZE];
+static uint8_t auth_first = 0;
 static char auth_parse_buf[BLE_BUF_SIZE];
-static volatile bool auth_ready = false;
+static volatile uint8_t auth_waiting = 0;
 static portMUX_TYPE rx_lock = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool data_ready = false;
 static volatile bool has_received_data = false;
@@ -483,10 +488,15 @@ class AuthCallbacks : public NimBLECharacteristicCallbacks {
         std::string val = chr->getValue();
         size_t len = std::min(val.length(), (size_t)(BLE_BUF_SIZE - 1));
         portENTER_CRITICAL(&rx_lock);
-        memcpy(auth_buf, val.c_str(), len);
-        auth_buf[len] = '\0';
-        auth_ready = true;
+        const bool room = auth_waiting < AUTH_SLOTS;
+        if (room) {
+            char* slot = auth_q[(auth_first + auth_waiting) % AUTH_SLOTS];
+            memcpy(slot, val.c_str(), len);
+            slot[len] = '\0';
+            auth_waiting = auth_waiting + 1;
+        }
         portEXIT_CRITICAL(&rx_lock);
+        if (!room) device_console().println("BLE: AUTH queue full, write dropped");
         chr->setValue((const uint8_t*)"", 0);   // don't keep a token readable in the attribute
     }
 };
@@ -805,14 +815,18 @@ void ble_disconnect_all(void) {
 }
 
 bool ble_has_auth(void) {
-    return auth_ready;
+    return auth_waiting > 0;
 }
 
 const char* ble_get_auth(void) {
     portENTER_CRITICAL(&rx_lock);
-    memcpy(auth_parse_buf, auth_buf, sizeof(auth_parse_buf));
-    memset(auth_buf, 0, sizeof(auth_buf));
-    auth_ready = false;
+    auth_parse_buf[0] = '\0';
+    if (auth_waiting > 0) {
+        memcpy(auth_parse_buf, auth_q[auth_first], sizeof(auth_parse_buf));
+        memset(auth_q[auth_first], 0, sizeof(auth_q[auth_first]));
+        auth_first = (auth_first + 1) % AUTH_SLOTS;
+        auth_waiting = auth_waiting - 1;
+    }
     portEXIT_CRITICAL(&rx_lock);
     return auth_parse_buf;
 }
